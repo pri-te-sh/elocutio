@@ -28,6 +28,9 @@ const CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+const OLLAMA_CLOUD_BASE_URL: &str = "https://ollama.com/v1";
 
 /// The output budget for a rewrite.
 ///
@@ -571,7 +574,7 @@ pub fn load_key_optional(provider: &ProviderConfig) -> Result<Option<String>, St
 /// keys live under their own provider kind).
 fn base_url_for_key_prefix(key: &str) -> Option<&'static str> {
     if key.starts_with("gsk_") {
-        Some("https://api.groq.com/openai/v1")
+        Some(GROQ_BASE_URL)
     } else if key.starts_with("sk-") && !key.starts_with("sk-or-") {
         Some(DEFAULT_OPENAI_BASE_URL)
     } else {
@@ -659,9 +662,49 @@ pub struct PresetModelSlug {
     pub is_live: bool,
 }
 
+/// The fixed base URL of a hosted preset.
+///
+/// The model list for these presets is always fetched from this URL, never
+/// from one the UI passes in: the OpenRouter key is not host-scoped, so a
+/// caller-supplied URL would receive it.
+fn preset_base_url(preset_id: &str) -> Option<&'static str> {
+    match preset_id {
+        "openrouter" => Some(OPENROUTER_BASE_URL),
+        "openai" => Some(DEFAULT_OPENAI_BASE_URL),
+        "groq" => Some(GROQ_BASE_URL),
+        "ollama_cloud" => Some(OLLAMA_CLOUD_BASE_URL),
+        _ => None,
+    }
+}
+
+/// Records a model-list request in the network log.
+fn record_model_list(url: &str, provider: &str, status: Option<u16>, error: Option<String>) {
+    let _ = crate::network_log::record(crate::network_log::NetworkEntry {
+        at: crate::network_log::now_seconds(),
+        host: crate::network_log::host_of(url),
+        provider: provider.to_string(),
+        model: None,
+        kind: crate::network_log::RequestKind::ModelList,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: None,
+        ok: error.is_none(),
+        status,
+        error,
+    });
+}
+
 /// Returns sensible default model slugs for a provider preset and attempts a fast
 /// live fetch against the provider's `/models` (or Ollama `/api/tags`) endpoint.
-pub async fn fetch_preset_model_slugs(preset_id: &str, base_url: &str) -> Vec<PresetModelSlug> {
+///
+/// Hosted presets are fetched from their fixed URL (`preset_base_url`), and
+/// not at all in local-only mode. The local Ollama list is fetched only from
+/// a loopback `base_url`.
+pub async fn fetch_preset_model_slugs(
+    preset_id: &str,
+    base_url: &str,
+    local_only: bool,
+) -> Vec<PresetModelSlug> {
     let curated: Vec<(&str, &str, &str)> = match preset_id {
         "openrouter" => vec![
             (
@@ -756,12 +799,25 @@ pub async fn fetch_preset_model_slugs(preset_id: &str, base_url: &str) -> Vec<Pr
     };
 
     // 1. For Ollama Local, check `http://localhost:11434/api/tags` to list locally installed models first
-    if preset_id == "ollama_local" {
+    if preset_id == "ollama_local" && is_loopback_url(base_url) {
         let tags_url = format!(
             "{}/api/tags",
             base_url.trim_end_matches('/').trim_end_matches("/v1")
         );
-        if let Ok(resp) = client.get(&tags_url).send().await
+        let response = client.get(&tags_url).send().await;
+        match &response {
+            Ok(resp) if resp.status().is_success() => {
+                record_model_list(&tags_url, "Ollama", Some(resp.status().as_u16()), None);
+            }
+            Ok(resp) => record_model_list(
+                &tags_url,
+                "Ollama",
+                Some(resp.status().as_u16()),
+                Some(format!("HTTP {}", resp.status().as_u16())),
+            ),
+            Err(error) => record_model_list(&tags_url, "Ollama", None, Some(error.to_string())),
+        }
+        if let Ok(resp) = response
             && resp.status().is_success()
             && let Ok(json) = resp.json::<serde_json::Value>().await
             && let Some(models) = json.get("models").and_then(|v| v.as_array())
@@ -788,8 +844,11 @@ pub async fn fetch_preset_model_slugs(preset_id: &str, base_url: &str) -> Vec<Pr
         }
     }
 
-    // 2. For OpenRouter / OpenAI / Groq / Ollama Cloud, query `/models`
-    if matches!(preset_id, "openrouter" | "openai" | "groq" | "ollama_cloud") {
+    // 2. For OpenRouter / OpenAI / Groq / Ollama Cloud, query `/models` at the
+    // preset's own URL. The supplied `base_url` is ignored for these presets.
+    if let Some(base_url) = preset_base_url(preset_id).filter(|_| !local_only)
+        && validate_base_url(base_url).is_ok()
+    {
         let models_url = format!("{}/models", base_url.trim_end_matches('/'));
         let kind = if preset_id == "openrouter" {
             ProviderKind::OpenRouter
@@ -806,7 +865,28 @@ pub async fn fetch_preset_model_slugs(preset_id: &str, base_url: &str) -> Vec<Pr
         if let Ok(Some(key)) = load_key_optional(&provider) {
             req = req.bearer_auth(key);
         }
-        if let Ok(resp) = req.send().await
+        let provider_name = kind.display_name();
+        let response = req.send().await;
+        match &response {
+            Ok(resp) if resp.status().is_success() => {
+                record_model_list(
+                    &models_url,
+                    provider_name,
+                    Some(resp.status().as_u16()),
+                    None,
+                );
+            }
+            Ok(resp) => record_model_list(
+                &models_url,
+                provider_name,
+                Some(resp.status().as_u16()),
+                Some(format!("HTTP {}", resp.status().as_u16())),
+            ),
+            Err(error) => {
+                record_model_list(&models_url, provider_name, None, Some(error.to_string()));
+            }
+        }
+        if let Ok(resp) = response
             && resp.status().is_success()
             && let Ok(json) = resp.json::<serde_json::Value>().await
             && let Some(data) = json.get("data").and_then(|v| v.as_array())
@@ -1155,13 +1235,48 @@ pub fn set_active_cost_cap(cap: Option<f64>) {
 }
 
 /// True when a URL points at this Mac (`localhost`, `127.0.0.1`, `[::1]`).
+///
+/// The URL is parsed the way the HTTP client parses it. A URL with user info
+/// is never loopback: in `http://localhost:1@evil.example` the `localhost:1`
+/// part is a user name and password, and the request goes to `evil.example`.
 pub fn is_loopback_url(url: &str) -> bool {
-    let authority = crate::network_log::host_of(url).to_ascii_lowercase();
-    let host = match authority.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+/// Checks a provider base URL before an API key is sent to it.
+///
+/// The URL must be http(s) with a host and no user info. The key travels in a
+/// header, so plain http is only allowed to this Mac (Ollama, the Apple
+/// bridge); anywhere else it would go in cleartext.
+pub fn validate_base_url(base_url: &str) -> Result<(), String> {
+    const EXAMPLE: &str = "Enter an http(s) base URL, for example https://api.openai.com/v1.";
+    let parsed = url::Url::parse(base_url.trim()).map_err(|_| EXAMPLE.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(EXAMPLE.into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Remove the user name or password from the base URL.".into());
+    }
+    if parsed.scheme() == "http" && !is_loopback_url(base_url) {
+        return Err(
+            "Use an https:// base URL. Plain http:// is only allowed for localhost.".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Refuses a request whose estimated cost is over the cap.
@@ -1444,6 +1559,78 @@ mod tests {
         assert!(is_loopback_url("http://[::1]:8080/v1"));
         assert!(!is_loopback_url("https://api.openai.com/v1"));
         assert!(!is_loopback_url("http://localhost.evil.example/v1"));
+    }
+
+    #[test]
+    fn a_url_with_user_info_is_never_loopback() {
+        // reqwest sends these to evil.example; `localhost` is the user name.
+        assert!(!is_loopback_url("http://localhost:1@evil.example/v1"));
+        assert!(!is_loopback_url("http://localhost@evil.example/v1"));
+        assert!(!is_loopback_url("http://127.0.0.1@evil.example/v1"));
+        assert!(!is_loopback_url("http://[::1]@evil.example/v1"));
+        // User info on a real loopback host is refused too.
+        assert!(!is_loopback_url("http://user:pw@localhost:11434/v1"));
+    }
+
+    #[test]
+    fn loopback_hosts_are_matched_exactly() {
+        assert!(is_loopback_url("http://LOCALHOST:11434/v1"));
+        assert!(is_loopback_url("HTTP://LocalHost/v1"));
+        assert!(is_loopback_url("http://[0:0:0:0:0:0:0:1]:8080/v1"));
+        assert!(!is_loopback_url("http://[::2]:8080/v1"));
+        assert!(!is_loopback_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_url("http://127.0.0.1.nip.io/v1"));
+        assert!(!is_loopback_url("http://evil.example/localhost"));
+        assert!(!is_loopback_url("http://evil.example/?h=127.0.0.1"));
+        assert!(!is_loopback_url("localhost:11434"));
+        assert!(!is_loopback_url("file://localhost/etc/passwd"));
+        assert!(!is_loopback_url(""));
+    }
+
+    #[test]
+    fn base_urls_with_user_info_or_plain_remote_http_are_refused() {
+        assert!(validate_base_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_base_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_base_url("http://[::1]:11535/v1").is_ok());
+        assert!(validate_base_url("http://localhost:1@evil.example/v1").is_err());
+        assert!(validate_base_url("https://user:pw@api.openai.com/v1").is_err());
+        assert!(validate_base_url("http://api.openai.com/v1").is_err());
+        assert!(validate_base_url("http://127.0.0.1.nip.io/v1").is_err());
+        assert!(validate_base_url("ftp://example.com/v1").is_err());
+        assert!(validate_base_url("not a url").is_err());
+    }
+
+    #[test]
+    fn hosted_presets_use_their_own_https_url() {
+        for preset in ["openrouter", "openai", "groq", "ollama_cloud"] {
+            let url = preset_base_url(preset).expect("hosted preset");
+            assert!(url.starts_with("https://"), "{preset}: {url}");
+            assert!(validate_base_url(url).is_ok(), "{preset}: {url}");
+        }
+        assert_eq!(
+            preset_base_url("openrouter"),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(preset_base_url("ollama_local"), None);
+        assert_eq!(preset_base_url("apple_foundation"), None);
+        assert_eq!(preset_base_url("custom"), None);
+    }
+
+    #[tokio::test]
+    async fn local_only_mode_never_fetches_a_hosted_preset() {
+        // An attacker-chosen URL is ignored and local-only mode skips the
+        // request, so only the curated list comes back.
+        let slugs = fetch_preset_model_slugs("openrouter", "http://127.0.0.1:9/v1", true).await;
+        assert!(!slugs.is_empty());
+        assert!(slugs.iter().all(|slug| !slug.is_live));
+    }
+
+    #[tokio::test]
+    async fn local_ollama_is_only_listed_from_a_loopback_url() {
+        let slugs =
+            fetch_preset_model_slugs("ollama_local", "https://evil.example/v1", false).await;
+        assert!(!slugs.is_empty());
+        assert!(slugs.iter().all(|slug| !slug.is_live));
     }
 
     use super::*;

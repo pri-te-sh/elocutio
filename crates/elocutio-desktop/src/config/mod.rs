@@ -164,7 +164,7 @@ impl Config {
             card_suggestion_count: 0,
             widget_anchors: crate::widget_anchor::WidgetAnchors::default(),
             local_only: false,
-            blocklist: Vec::new(),
+            blocklist: default_blocklist(),
         }
     }
 
@@ -596,6 +596,53 @@ where
     serde_json::from_value(value).map(Some)
 }
 
+/// Apps a new configuration never reads: terminals and password managers.
+///
+/// macOS entries are bundle IDs; Windows entries are executable names, matched
+/// case-insensitively by file name (`integration_bundle_matches`). Only a new
+/// configuration starts with this list; an existing user's blocklist is never
+/// rewritten, and a config file without a `blocklist` field keeps an empty one.
+pub const DEFAULT_BLOCKLIST: &[&str] = &[
+    // macOS terminals
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.Warp-Stable",
+    // macOS password managers
+    "com.apple.keychainaccess",
+    "com.apple.Passwords",
+    "com.agilebits.onepassword7",
+    "com.1password.1password",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+    "com.dashlane.dashlanephonefinal",
+    "me.proton.pass.electron",
+    // Windows terminals
+    "WindowsTerminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    // Windows password managers
+    "KeePass.exe",
+    "KeePassXC.exe",
+    "1Password.exe",
+    "Bitwarden.exe",
+    "Dashlane.exe",
+    "ProtonPass.exe",
+    "Keeper.exe",
+    "KeeperPasswordManager.exe",
+    "Enpass.exe",
+];
+
+fn default_blocklist() -> Vec<String> {
+    let mut blocklist: Vec<String> = DEFAULT_BLOCKLIST
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    // `block_app` keeps the list sorted; a new list starts the same way.
+    blocklist.sort();
+    blocklist
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self::new()
@@ -613,7 +660,66 @@ fn write_atomically(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Integration};
+    use super::{Config, DEFAULT_BLOCKLIST, Integration};
+
+    #[test]
+    fn a_new_config_blocks_terminals_and_password_managers() {
+        let mut config = Config::new();
+        assert_eq!(config.blocklist.len(), DEFAULT_BLOCKLIST.len());
+        for id in [
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "com.1password.1password",
+            "com.apple.keychainaccess",
+            "org.keepassxc.keepassxc",
+        ] {
+            assert!(config.is_blocked(id), "{id}");
+            assert!(!config.resolve_integration(id), "{id}");
+        }
+        // Windows paths match by file name, case-insensitively.
+        for path in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\windowsterminal.exe",
+            r"C:\Program Files\PowerShell\7\PWSH.EXE",
+            r"C:\Users\me\AppData\Local\1Password\app\8\1Password.exe",
+            r"C:\Program Files\KeePassXC\KeePassXC.exe",
+        ] {
+            assert!(config.is_blocked(path), "{path}");
+            assert!(!config.resolve_integration(path), "{path}");
+        }
+        assert!(!config.is_blocked("com.apple.TextEdit"));
+        assert!(!config.is_blocked(r"C:\Windows\System32\notepad.exe"));
+    }
+
+    #[test]
+    fn a_new_config_round_trips_its_blocklist() {
+        let config = Config::new();
+        let deserialized = Config::deserialize_main(&config.serialize_main().unwrap()).unwrap();
+        assert_eq!(deserialized.blocklist, config.blocklist);
+    }
+
+    #[test]
+    fn an_existing_config_keeps_its_blocklist() {
+        let mut config = Config::new();
+        config.blocklist = vec!["com.example.Custom".to_string()];
+        let deserialized = Config::deserialize_main(&config.serialize_main().unwrap()).unwrap();
+        assert_eq!(
+            deserialized.blocklist,
+            vec!["com.example.Custom".to_string()]
+        );
+
+        // An empty list the user chose stays empty.
+        config.blocklist.clear();
+        let deserialized = Config::deserialize_main(&config.serialize_main().unwrap()).unwrap();
+        assert!(deserialized.blocklist.is_empty());
+
+        // A config written before the blocklist existed is not given one.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&config.serialize_main().unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("blocklist");
+        let deserialized = Config::deserialize_main(&value.to_string()).unwrap();
+        assert!(deserialized.blocklist.is_empty());
+    }
     use harper_core::DictWordMetadata;
 
     #[test]

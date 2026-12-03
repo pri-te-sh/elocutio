@@ -2439,6 +2439,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "windows 0.62.2",
 ]
 
 [[package]]

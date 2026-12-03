@@ -130,7 +130,6 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         run_resolver_quality_check,
         start_highlighter_service,
         stop_highlighter_service,
-        launch_app,
         search_apps,
         check_text_local,
         analyze_studio_text,
@@ -320,16 +319,9 @@ async fn set_provider_base_url(
     config: State<'_, Arc<Mutex<Config>>>,
 ) -> Result<String, String> {
     let base_url = base_url.trim().trim_end_matches('/').to_string();
-    if base_url.is_empty() || !base_url.starts_with("http") {
-        return Err("Enter an http(s) base URL, for example https://api.openai.com/v1.".into());
-    }
-    // The API key travels in a header, so plain http is only allowed to this
-    // Mac (Ollama, the Apple bridge); anywhere else it would go in cleartext.
-    if base_url.starts_with("http://") && !openrouter::is_loopback_url(&base_url) {
-        return Err(
-            "Use an https:// base URL. Plain http:// is only allowed for localhost.".into(),
-        );
-    }
+    // http(s) only, no user info, and plain http only to this Mac: the API
+    // key travels in a header.
+    openrouter::validate_base_url(&base_url)?;
     let mut config = config.lock().await;
     config.provider_base_url = base_url.clone();
     config
@@ -828,8 +820,10 @@ async fn list_provider_models(
 async fn fetch_provider_preset_models(
     preset_id: String,
     base_url: String,
+    config: State<'_, Arc<Mutex<Config>>>,
 ) -> Result<Vec<crate::openrouter::PresetModelSlug>, String> {
-    Ok(crate::openrouter::fetch_preset_model_slugs(&preset_id, &base_url).await)
+    let local_only = config.lock().await.local_only;
+    Ok(crate::openrouter::fetch_preset_model_slugs(&preset_id, &base_url, local_only).await)
 }
 
 /// The default model id for the configured provider.
@@ -1830,14 +1824,6 @@ fn run_resolver_quality_check() -> Result<crate::quality::ResolverQuality, Strin
 }
 
 #[tauri::command]
-fn launch_app(bundle_id: String, broker: State<'_, RwLock<DynBroker>>) -> Result<(), String> {
-    broker
-        .read()
-        .map_err(|error| format!("Failed to read platform broker: {error}"))?
-        .launch_app_bundle(&bundle_id)
-}
-
-#[tauri::command]
 fn search_apps(
     query: String,
     broker: State<'_, RwLock<DynBroker>>,
@@ -2576,8 +2562,7 @@ async fn elo_rewrite_focused_text(
     let (can_try_cloud, provider, model, tone, instruction) = {
         let cfg = config.lock().await;
         let is_local_endpoint = cfg.provider_kind == ProviderKind::OpenAiCompatible
-            && (cfg.provider_base_url.contains("localhost")
-                || cfg.provider_base_url.contains("127.0.0.1"));
+            && openrouter::is_loopback_url(&cfg.provider_base_url);
         let key_ok = is_local_endpoint
             || openrouter::key_status_for(&provider_from(&cfg))
                 .map(|s| s.present)

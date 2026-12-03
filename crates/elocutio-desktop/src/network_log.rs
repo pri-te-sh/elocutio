@@ -244,17 +244,28 @@ fn trim(path: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-/// The host of a URL, without the scheme or the path.
+/// The host (and any non-default port) of a URL, without the scheme, the
+/// user info or the path.
+///
+/// The URL is parsed the way the HTTP client parses it, so the logged host is
+/// the host the request actually went to: `http://localhost@evil.example`
+/// logs `evil.example`, not `localhost`. A bare host (`openrouter.ai`) is read
+/// as an https URL.
 pub fn host_of(url: &str) -> String {
-    let without_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    without_scheme
-        .split('/')
-        .next()
-        .unwrap_or(without_scheme)
-        .to_string()
+    let url = url.trim();
+    let parsed = if url.contains("://") {
+        url::Url::parse(url)
+    } else {
+        url::Url::parse(&format!("https://{url}"))
+    };
+    match parsed {
+        Ok(parsed) => match (parsed.host_str(), parsed.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
+            (None, _) => String::new(),
+        },
+        Err(_) => String::new(),
+    }
 }
 
 pub fn now_seconds() -> u64 {
@@ -273,6 +284,21 @@ mod tests {
         assert_eq!(host_of("https://openrouter.ai/api/v1/key"), "openrouter.ai");
         assert_eq!(host_of("http://localhost:1234/v1/chat"), "localhost:1234");
         assert_eq!(host_of("openrouter.ai"), "openrouter.ai");
+    }
+
+    #[test]
+    fn the_host_is_the_one_the_request_goes_to() {
+        assert_eq!(
+            host_of("http://localhost:1@evil.example/v1"),
+            "evil.example"
+        );
+        assert_eq!(
+            host_of("https://user:pw@api.openai.com/v1"),
+            "api.openai.com"
+        );
+        assert_eq!(host_of("HTTPS://API.OpenAI.com/v1"), "api.openai.com");
+        assert_eq!(host_of("http://[::1]:8080/v1"), "[::1]:8080");
+        assert_eq!(host_of("not a url"), "");
     }
 
     #[test]

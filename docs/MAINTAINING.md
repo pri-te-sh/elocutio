@@ -28,8 +28,16 @@ architecture live in [`PLAN.md`](PLAN.md) and [`ARCHITECTURE.md`](ARCHITECTURE.m
 - Enable GitHub Actions for the repository. The CI workflow is
   `.github/workflows/ci.yml`.
 - Require the `Rust (fmt, clippy, test)`, `Docs`, and `Web (Prettier,
-  Svelte check/build)` jobs before merging to `main`. Do **not** require the
-  macOS app workflow — it is manual by design.
+  Svelte check/build)` jobs before merging to `main`.
+- The app workflows run on pull requests, but only when their paths change,
+  so do **not** make them required checks (a required check that never runs
+  blocks the merge):
+  - `macos-app.yml` runs on pull requests that touch `apps/macos/`,
+    `crates/`, `packages/desktop-ui/`, `vendor/harper/`, the workflow, or
+    `rust-toolchain.toml`, and can be started by hand.
+  - `windows-app.yml` runs on pull requests that touch `apps/windows/` or the
+    same shared paths, on pushes to `feat/windows-*` branches, and by hand. It
+    checks, tests, and builds debug NSIS and MSI bundles on `windows-latest`.
 - Protect `main`: require a pull request, at least one review, passing checks,
   and conversation resolution. Allow administrators to bypass only in an
   emergency.
@@ -163,20 +171,42 @@ Tauri updater artifacts and a Homebrew cask.
 
 These must remain true for every release:
 
-- API keys are in the macOS Data Protection Keychain, device-only and non-synchronizable.
-- API keys are read only by the provider layer and never logged.
-- The bridge binds to `127.0.0.1` with a pairing token and Origin allowlist.
-- The app contacts only configured provider hosts and the update endpoint.
-- No telemetry by default.
-- Voice samples are encrypted at rest and deletion cascades.
-- Secure input fields are never read or written.
+- API keys are in the OS credential store (macOS Keychain or Windows
+  Credential Manager, through `keyring`), never in `config.json`, SQLite, or
+  logs.
+- API keys are read only by the provider layer and never returned to a
+  webview.
+- A provider key is sent only to the host it was saved for, over HTTPS unless
+  the host is loopback.
+- Any loopback listener binds to `127.0.0.1` and refuses browser requests
+  (`Origin` header) and foreign `Host` headers. Today that is the macOS Apple
+  on-device bridge on port 11535; the planned browser bridge must add a
+  pairing token as well.
+- The app contacts only configured provider hosts. There is no update
+  endpoint yet.
+- No telemetry.
+- Raw voice samples are never written to disk, and deleting the voice profile
+  deletes its files and SQLite rows.
+- Secure input fields (macOS) and password fields (Windows) are never read or
+  written.
 - Google Docs is not claimed as supported.
+- `docs/PRIVACY.md` describes what the code does. A privacy property the code
+  does not have yet goes under its Known gaps heading, not in the main text.
+
+Targets that are **not** met yet, and must not be claimed until they are: the
+Data Protection keychain (device-only, non-synchronizable), voice data
+encrypted at rest, retention limits on usage and learned-edit data, and a
+default block list for sensitive apps. See the Known gaps in
+[`PRIVACY.md`](PRIVACY.md).
 
 ## Naming and trademark
 
 - The product name is **Elocutio** (ADR-020).
 - Complete US/EU/UK trademark clearance in classes 9 and 42 before launch.
 - `elocutio.app` is planned but not yet registered; do not claim it until it is.
+  `SECURITY.md` names `security@elocutio.app` only as a future fallback and
+  says it does not receive mail yet; GitHub private vulnerability reporting is
+  the working channel. Update both files when the domain and mailbox exist.
 - Do not use Grammarly, Superhuman, or Harper logos or imply endorsement.
 - Keep the "built on Harper" attribution and Apache-2.0 notices.
 

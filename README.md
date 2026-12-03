@@ -4,12 +4,12 @@
     <img src="assets/brand/lockup-indigo.png" alt="Elocutio" width="420" />
   </picture>
   <h3>Your voice. Clearly expressed.</h3>
-  <p>A private, open-source writing companion for macOS — with Windows, browser, iOS, and Android on the roadmap.</p>
+  <p>A private, open-source writing companion for macOS, with a pre-release Windows app — and browser, iOS, and Android on the roadmap.</p>
   <p>
     <a href="https://pri-te-sh.github.io/elocutio/"><img src="https://img.shields.io/badge/website-elocutio-191F70.svg" alt="Website"></a>
     <a href="https://github.com/pri-te-sh/elocutio/actions/workflows/ci.yml"><img src="https://github.com/pri-te-sh/elocutio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
-    <a href="#requirements"><img src="https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg" alt="Platform: macOS 14+"></a>
+    <a href="#requirements"><img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20Windows%20(pre--release)-lightgrey.svg" alt="Platform: macOS 14+ | Windows (pre-release)"></a>
     <a href="ROADMAP.md"><img src="https://img.shields.io/badge/status-pre--alpha-orange.svg" alt="Status: pre-alpha"></a>
     <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs welcome"></a>
   </p>
@@ -19,7 +19,7 @@
 
 **Elocutio** (el-oh-KOO-tee-oh) improves the text you are already writing — in Mail, Slack, Notes, Word, or your browser — while keeping it sounding like you. Local rules catch the obvious mistakes instantly and offline. A model you choose handles judgment: clarity, tone, and rewrites. You bring the API key (or run a local model), and your text goes only to the provider you configured.
 
-> **Status: pre-alpha.** The macOS app builds and runs from this repository. It is built on a fork of [Harper](https://github.com/Automattic/harper) (Apache-2.0). There is no signed release yet, and breaking changes are expected. See the [roadmap](ROADMAP.md) and [progress dashboard](docs/PROGRESS.md).
+> **Status: pre-alpha.** The macOS app builds and runs from this repository. A Windows app also builds from source; it is pre-release and only checked in Notepad so far ([details](apps/windows/README.md)). It is built on a fork of [Harper](https://github.com/Automattic/harper) (Apache-2.0). There is no signed release yet, and breaking changes are expected. See the [roadmap](ROADMAP.md) and [progress dashboard](docs/PROGRESS.md).
 
 <p align="center">
   <img src="assets/screenshots/screen-manuscript.png" alt="Elocutio Studio — manuscript editor" width="880" />
@@ -53,7 +53,7 @@
 
 **Providers:** OpenRouter, OpenAI, Groq, Ollama (local or cloud), any OpenAI-compatible endpoint, and Apple's on-device Foundation Model (macOS 26) through a built-in local bridge.
 
-**Privacy:** your dictionary, settings, usage, and voice profile stay in `~/Library/Application Support/elocutio/`. API keys are stored only in the macOS Keychain, one per provider host, so a key saved for one provider is never sent to another. Local-only mode keeps everything on the Mac, and a network log in Settings lists the provider requests that left it.
+**Privacy:** your dictionary, settings, usage, and voice profile stay in `~/Library/Application Support/elocutio/` (`%APPDATA%\elocutio\` on Windows). API keys are stored only in the macOS Keychain or Windows Credential Manager, one per provider host, so a key saved for one provider is never sent to another. Local-only mode keeps chat requests on your computer, and a local network log (`network-log.jsonl`) records each chat request and key check. See [PRIVACY.md](docs/PRIVACY.md), including its list of known gaps.
 
 See [`docs/M0-VERIFICATION.md`](docs/M0-VERIFICATION.md) for the tested app matrix and known limitations.
 
@@ -112,7 +112,7 @@ Elocutio does not fine-tune a model on your writing. It builds a local, explaina
 | --- | --- | --- |
 | **macOS** | **v1 target** | Tauri + Accessibility overlay, menu-bar app |
 | **Chrome/Edge** | Planned (M3) | Manifest V3 extension + local bridge |
-| **Windows** | After v1 | Tauri + UI Automation |
+| **Windows** | Pre-release: builds from source; checked in Notepad only | Tauri + UI Automation; see [apps/windows](apps/windows/README.md) |
 | **iOS / Android** | Planned | Native apps with keyboard / accessibility extensions |
 
 Milestones and scope: [ROADMAP.md](ROADMAP.md) and [docs/PLAN.md](docs/PLAN.md). Feature-by-feature targets: [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md).
@@ -123,6 +123,8 @@ Milestones and scope: [ROADMAP.md](ROADMAP.md) and [docs/PLAN.md](docs/PLAN.md).
 - Accessibility permission (needed to read and edit text in other apps)
 - An API key for a supported provider, or a local model (Ollama, or Apple's on-device model on macOS 26)
 - For development: Xcode Command Line Tools, Rust 1.98+, Node.js 22+, pnpm 11+, Python 3.11+, and [`just`](https://github.com/casey/just)
+
+The Windows app (pre-release) needs Windows 11 and the Tauri prerequisites for Windows; see [apps/windows/README.md](apps/windows/README.md).
 
 ## Development
 
@@ -152,8 +154,10 @@ No Apple Developer identity? `just dev-cert` creates a stable self-signed one.
 
 ```text
 .
-├── apps/macos/          # macOS app: Tauri (Rust) + Svelte, forked from Harper
-├── apps/{windows,ios,android}/   # future platform shells (planned)
+├── apps/macos/          # macOS shell: Tauri + Accessibility broker, forked from Harper
+├── apps/windows/        # Windows shell: Tauri + UI Automation broker (pre-release)
+├── apps/{ios,android}/  # future platform shells (planned)
+├── packages/desktop-ui/ # shared Svelte UI for the desktop apps
 ├── crates/
 │   ├── elocutio-core/       # suggestion model and domain types
 │   ├── elocutio-analysis/   # chunking, prompts, span resolution, merging, tone
@@ -161,7 +165,8 @@ No Apple Developer identity? `just dev-cert` creates a stable self-signed one.
 │   ├── elocutio-voice/      # voice profiles, style cards, copy guard
 │   ├── elocutio-store/      # storage types
 │   ├── elocutio-bridge/     # browser-extension protocol
-│   └── elocutio-platform/   # shared capture/injection/overlay traits
+│   ├── elocutio-platform/   # shared capture/injection/overlay traits
+│   └── elocutio-desktop/    # shared Tauri backend for macOS and Windows
 ├── vendor/harper/       # vendored harper-core subset (Apache-2.0)
 ├── extensions/chrome/   # MV3 extension (planned)
 ├── assets/              # brand sources, icons, screenshots, site media

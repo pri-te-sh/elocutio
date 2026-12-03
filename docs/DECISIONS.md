@@ -212,6 +212,8 @@ Short, dated records of the choices that shape the build. Format: context → de
 
 **Decision.** Store keys with `kSecClassGenericPassword`, `kSecUseDataProtectionKeychain: true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `kSecAttrSynchronizable: false`, optional `.userPresence` access control. Keys live only in the main process; the highlighter never receives them.
 
+**Implementation note (2026-12).** Not implemented as written. The app stores keys through the `keyring` crate: `apple-native` (a generic password in the login Keychain) on macOS and `windows-native` (Credential Manager) on Windows, with service `app.elocutio.provider.*` and account `api_key` or `api_key@<host>`. The Data Protection attributes above are not set. The highlighter process no longer exists; the overlay runs in the main process and no command returns the key.
+
 **Consequences.** Slightly more complex Security framework code; keys are device-bound; users must re-enter on a new Mac.
 
 **Alternatives.** `UserDefaults` (insecure); environment variables (leak in process listings); iCloud Keychain (syncs secrets).

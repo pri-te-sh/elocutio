@@ -83,7 +83,7 @@ buffer rather than recomputing byte offsets.
 
 ### Keychain
 
-- Store/read/delete; survives restart; not in the legacy login keychain.
+- Store/read/delete; survives restart. Today keys go through `keyring`: the login Keychain on macOS (`apple-native`) and Credential Manager on Windows (`windows-native`). "Not in the login keychain" is a target that needs the Data Protection keychain ([ADR-013](DECISIONS.md)); it is not met yet.
 - Key absent from logs, diagnostics, and crash payloads.
 - Optional biometric gate (manual).
 
@@ -265,11 +265,11 @@ Fail CI if:
 - Dependency audit: `cargo audit` runs in CI over both the workspace and the
   macOS app lockfile (`rustsec/audit-check` plus an explicit app-tree run).
 - Injection: secure field guard (`IsSecureEventInputEnabled` and
-  `AXSecureTextField`), clipboard restore, and the paste read-back check all
-  have unit coverage.
-- The highlighter process has no provider configuration or keys: the key lives
-  in the Keychain in the main process, and the LLM cache carries suggestions
-  only.
+  `AXSecureTextField` on macOS, `IsPassword`/`ES_PASSWORD` on Windows),
+  clipboard restore, and the paste read-back check all have unit coverage.
+- No Tauri command returns a provider key: the key lives in the OS credential
+  store and is read by the provider layer only. The overlay runs in the main
+  process, so this is a code property rather than a process boundary.
 
 **Planned:**
 
@@ -288,7 +288,7 @@ Each new platform gets its own matrix and must not inherit a "supported" claim f
 | Platform | Minimum tests before announcement |
 | --- | --- |
 | **Chrome/Edge** | Gmail, Notion, Slack web, Linear, textarea; pairing; unpaired rejection; no keys in extension |
-| **Windows** | Notepad, Word, Outlook, Chrome, Slack; UIA read/write; clipboard fallback; signed installer; SmartScreen |
+| **Windows** | Notepad, Word, Outlook, Chrome, Slack; UIA read/write; clipboard fallback; signed installer; SmartScreen. Today only Notepad is enabled for the overlay and no app's write path is recorded as verified (`windowsOverlaySupported` and `windowsWriteLadderVerified` in `crates/elocutio-desktop/src/app_matrix.json`) |
 | **iOS** | Keyboard install + full-access prompt, share extension, in-app editor, voice profile import/export, App Store review |
 | **Android** | Keyboard enable/switch, 5 apps with AccessibilityService, overlay permission, Play policy review, battery/background limits |
 | **Safari/Firefox** | Extension load, contenteditable adapter, native messaging/WS, store review |

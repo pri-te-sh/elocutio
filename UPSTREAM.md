@@ -9,15 +9,16 @@ Elocutio is a fork of [Harper](https://github.com/Automattic/harper), licensed u
 | Upstream | `https://github.com/Automattic/harper` |
 | Base tag | `v2.13.0` (16 October 2026) |
 | Base commit | `f4ebc61d77df1fc00b6aa8bc604e91af3534dad1` (recorded in `upstream.lock`) |
-| Development checkout | `.upstream/harper` (gitignored; run `./scripts/fetch-upstream.sh`) |
+| Vendored subset | `vendor/harper/` (the four crates the app builds; patches in `vendor/harper/README.md`) |
+| Development checkout | `.upstream/harper` (gitignored full tree for diffs; run `./scripts/fetch-upstream.sh`) |
 | Local remote | `origin` (our repository) |
 | Upstream remote | `upstream` |
 
 ## What we reuse
 
 - `harper-core` and its path dependencies (local English grammar engine).
-- `harper-desktop`: macOS Accessibility broker, highlighter, tray, config, updater, Tauri shell.
-- Selected platform abstractions (`os_broker`, `windows_broker`) for a future Windows port.
+- `harper-desktop`: macOS Accessibility broker, highlighter, tray, config, Tauri shell. The updater was removed, the highlighter now runs in-process, and the shared parts moved to `crates/elocutio-desktop`.
+- Selected platform abstractions (`os_broker`, `windows_broker`); the Windows broker is now part of the pre-release Windows app in `apps/windows`.
 
 ## What we change
 
@@ -50,3 +51,5 @@ Maintain a short section here for each upstream sync:
 | Date | Upstream ref | Summary | Tests |
 | --- | --- | --- | --- |
 | 2026-10-19 | v2.13.0 | Initial fork planned; source fetched to `.upstream/harper` | Workspace tests pass; desktop spike pending |
+| 2026-10-19 | v2.13.0 | Vendored `harper-core`, `harper-brill`, `harper-pos-utils`, and `harper-dictionary-wordlist` into `vendor/harper/`; removed the optional thesaurus dependency | See `docs/M0-VERIFICATION.md` |
+| 2026-11-30 | v2.13.0 | Patched `harper-core` from `zip` 8.6 to `zip` 9 for RUSTSEC-2026-0429 and -0545 to -0548; `weirpack/mod.rs` handles the now-fallible `ZipFile::name()`. Drop once upstream moves to `zip` 9 ([#20](https://github.com/pri-te-sh/elocutio/pull/20)) | macOS app tests and `cargo audit` pass; `harper-core`'s own tests not run |

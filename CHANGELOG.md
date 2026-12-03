@@ -8,12 +8,56 @@ to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Windows app (pre-release, build from source).** A Windows shell in
+  `apps/windows`, built in three milestones by a contributor
+  ([#18](https://github.com/pri-te-sh/elocutio/issues/18)). Only Notepad has
+  been checked with the overlay so far, and there is no signed installer yet.
+  - Shared desktop core and UI: the Tauri backend moved into
+    `crates/elocutio-desktop` and the Svelte UI into `packages/desktop-ui`,
+    used by both `apps/macos` and `apps/windows`; Windows keys go to Credential
+    Manager through `keyring`'s `windows-native` backend; a `windows-app.yml`
+    workflow checks, tests, and builds debug NSIS/MSI bundles
+    ([#19](https://github.com/pri-te-sh/elocutio/pull/19)).
+  - A UI Automation text broker on a dedicated STA thread, span replacement
+    with a clipboard + Ctrl+V fallback and read-back verification, password
+    field refusal (`IsPassword`, `ES_PASSWORD`), clipboard history/cloud
+    opt-out markers, and Ctrl+Alt+Shift+E/A/Z shortcuts
+    ([#21](https://github.com/pri-te-sh/elocutio/pull/21)).
+  - A non-activating, click-through Win32 underline and hover-popover overlay
+    with multi-monitor DPI handling and a curated Windows app list
+    ([#22](https://github.com/pri-te-sh/elocutio/pull/22)).
+
+### Changed
+
+- The macOS app workflow runs once per pull request that touches the app or
+  shared code, and skips website-only changes
+  ([#14](https://github.com/pri-te-sh/elocutio/pull/14)).
+- Documentation now matches the code: `docs/PRIVACY.md` describes the files
+  and tables that actually hold user data and lists known gaps; the security
+  review, architecture, maintaining, and contributing docs describe the
+  shared desktop crate, the in-process overlay, and the Windows app.
+
+### Security
+
+- Cleared the RustSec advisories that failed the dependency audit: ammonia,
+  cookie, pulldown-cmark, quinn-udp, url, tokio, and rustix bumps, and
+  vendored `harper-core` moved to zip 9
+  ([#20](https://github.com/pri-te-sh/elocutio/pull/20)).
+
+## [0.1.0] - 2026-10-29
+
+The first tagged pre-alpha (`v0.1.0`), published on GitHub Releases as a
+universal DMG for macOS that is not notarized yet. The entries below were
+collected under "Unreleased" before the tag.
+
+### Added
+
 - **Elocutio Editorial Atelier UI (`apps/macos/src/App.svelte`)**:
   - Redesigned the macOS studio into a 6-pillar workspace: **Manuscript**, **Analytics**, **Apps**, **Lexicon**, **Voice DNA**, and **Privacy & AI**.
   - **Writing & AI Analytics (`get_writing_analytics`)**: Added an executive writing & AI telemetry dashboard featuring the **Prose Craft Index (0–100)**, **Editorial Time Saved**, **AI Co-Pilot Lift**, **AI Cost Efficiency**, **Hybrid Intelligence Split** (On-Device Harper vs. AI Co-Pilot), **4-Pillar Writing Mastery**, **7-Day Editorial Cadence**, **Active Manuscript Vital Signs**, **AI Model Efficiency Ledger**, and **Signature Refinements**.
   - **AI Provider Presets & Model Slug Discovery**: Added compact dropdown selectors for **OpenRouter**, **Ollama (Local)**, **Ollama Cloud**, **Apple Foundation Models (On-Device)**, **OpenAI Direct**, and **Groq Cloud**, with automatic model slug discovery via `/v1/models` and curated platform fallbacks.
   - **Apple Foundation Models On-Device Bridge (`apple_fm_bridge.rs`)**: Embedded a zero-configuration local OpenAI-compatible HTTP bridge (`127.0.0.1:11535/v1`) powered directly by macOS `FoundationModels.framework` (`SystemLanguageModel.default` and `LanguageModelSession`).
-  - **Local SQLite Personalization & Encrypted Credentials (`personalization_db.rs`)**: Added `~/Library/Application Support/elocutio/elocutio.sqlite3` with tables for `dictionary_words`, `editorial_rules`, `edit_events`, `voice_profile`, `app_preferences`, `encrypted_credentials` (AES-256-CBC encrypted API keys with per-installation random salt + PBKDF2-HMAC-SHA256), `ai_provider_configs`, and `ai_token_usage` (prompt/completion tokens, estimated USD cost, latency, and monthly budget tracking).
+  - **Local SQLite personalization database (`personalization_db.rs`)**: Added `~/Library/Application Support/elocutio/elocutio.sqlite3` with the tables `personal_dictionary`, `editorial_rules`, `learned_edit_events`, `voice_dna_traits`, `user_preferences`, `ai_token_usage` (time, model, token counts, cost), and a legacy `encrypted_credentials` table. API keys are stored in the macOS Keychain, not in SQLite; any key an earlier build left in `encrypted_credentials` is moved into the Keychain and the row is deleted.
   - **System-Wide Floating `"elo"` Companion (`elo_overlay.rs`)**: Added a non-activating macOS overlay window with inline error/style underlines, hover-expanded quick actions (`Fix`, `Rewrite`, `Check`), and an inline diff popover.
   - **Dynamic Template Menu-Bar Icon & Streamlined Tray (`tray.rs`)**: Enabled macOS template icon rendering (`icon_as_template(true)`) for automatic dark/light menu-bar contrast and simplified the menu bar dropdown to 4 core actions (`Open Elocutio Studio`, `Pause/Resume Overlay`, `Settings…`, `Quit Elocutio`).
   - **Virtualized Personal Lexicon & Single-Word Guard**: Added a paginated, searchable Lexicon view supporting 1,000+ words with bulk import, inline editing, and strict single-word validation so sentence-level readability lints offer `✦ Tighten Sentence` AI rewrites instead of `+ Lexicon`.
@@ -200,7 +244,9 @@ to follow [Semantic Versioning](https://semver.org/).
 ### Security
 
 - API keys move from the SQLite `encrypted_credentials` table (whose AES key was
-  derived from public values) into the macOS Keychain, as ADR-013 specifies.
+  derived from public values) into the macOS Keychain. They use the login
+  Keychain through `keyring`, not the Data Protection keychain ADR-013
+  proposes.
   Legacy rows and plaintext `credentials.json` entries are migrated once and
   deleted.
 - OpenAI-compatible keys are scoped to the endpoint host, so switching presets

@@ -33,6 +33,7 @@ body:
       label: Surface
       options:
         - macOS app / inline suggestions
+        - Windows app
         - Voice learning
         - Providers / models
         - Browser extension

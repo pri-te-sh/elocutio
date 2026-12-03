@@ -21,9 +21,9 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Open Mail
+        1. Open Mail (or Notepad on Windows)
         2. Select this sentence
-        3. Press Control+Option+G
+        3. Press Option+Command+E (Ctrl+Alt+Shift+E on Windows) to rewrite it
         4. ...
     validations:
       required: true
@@ -32,7 +32,7 @@ body:
     attributes:
       label: App and field
       description: Which app, site, or field were you writing in?
-      placeholder: "Mail compose, Chrome / Gmail, Word, Notes..."
+      placeholder: "Mail compose, Notes, Word, Notepad, Chrome / Gmail..."
     validations:
       required: true
   - type: input
@@ -41,11 +41,21 @@ body:
       label: Provider and model
       description: Which provider/model was selected? Do not include the key.
       placeholder: "OpenRouter / anthropic/claude-haiku-5.5"
-  - type: input
-    id: macos
+  - type: dropdown
+    id: os
     attributes:
-      label: macOS version
-      placeholder: "26.6 (25G83)"
+      label: Operating system
+      options:
+        - macOS
+        - Windows (pre-release)
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      description: On macOS, Apple menu → About This Mac. On Windows, run `winver`.
+      placeholder: "macOS 26.6 (25G83) or Windows 11 24H2 (26100.4061)"
     validations:
       required: true
   - type: input
@@ -59,7 +69,7 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: Paste the redacted diagnostics export or relevant log lines. Never include keys or full documents.
+      description: Paste relevant log lines (run the app from a terminal to see them). There is no diagnostics export yet. Never include keys or full documents.
       render: shell
   - type: checkboxes
     id: checks

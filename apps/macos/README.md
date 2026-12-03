@@ -61,23 +61,26 @@ the app.
 
 ## Layout
 
+Most of the app lives in shared code: the Tauri backend in
+[`crates/elocutio-desktop`](../../crates/elocutio-desktop) (commands, config,
+providers and keys, the in-process `elo` overlay, storage, tray) and the
+Svelte UI in [`packages/desktop-ui`](../../packages/desktop-ui). This
+directory holds only the macOS shell:
+
 ```text
 apps/macos/
-├── src/                    # minimal Svelte setup/status UI (M0)
-├── public/                 # light/dark lockups for the UI
+├── src/main.ts             # mounts the shared @elocutio/desktop-ui app
 ├── test/overlay.html       # controlled Safari/Chrome AX test target
 └── src-tauri/
     ├── src/
-    │   ├── main.rs         # Tauri main + highlighter subprocess
-    │   ├── openrouter.rs   # Keychain + OpenRouter key/rewrite (M0)
+    │   ├── main.rs         # Tauri entry point; wires the macOS broker into elocutio-desktop
     │   ├── mac_broker/     # Accessibility broker (inherited; audited)
-    │   ├── highlighter/    # egui overlay and suggestion cards
-    │   ├── tray.rs
-    │   ├── windows.rs
-    │   └── config/         # JSON config, integrations, dictionary
+    │   ├── pasteboard.rs   # transient, concealed NSPasteboard writes and restore
+    │   └── apple_fm_bridge.rs  # Apple on-device model bridge on 127.0.0.1:11535
+    ├── capabilities/       # Tauri permissions for the app's windows
     ├── icons/              # generated from assets/icons
     ├── tauri.conf.json
-    └── Cargo.toml          # standalone workspace; vendored harper-core paths
+    └── Cargo.toml          # standalone cargo project; vendored harper-core paths
 ```
 
 ## What M0 changed

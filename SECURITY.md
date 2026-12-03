@@ -8,7 +8,12 @@ Please **do not** open a public issue for security problems.
 <https://github.com/pri-te-sh/elocutio> ("Report a vulnerability"). This creates a
 private advisory visible only to the maintainers.
 
-If private reporting is unavailable, email `security@elocutio.app` with:
+If private reporting is unavailable, open a public issue that says only that you
+have a security report and asks a maintainer to contact you, without any
+details. A dedicated address, `security@elocutio.app`, is planned, but the
+domain is not registered yet, so **that address does not receive mail**.
+
+Include in your report:
 
 - a description of the issue,
 - steps to reproduce,
@@ -34,7 +39,7 @@ In scope:
 
 Out of scope:
 
-- Issues requiring a jailbroken or already-compromised macOS
+- Issues requiring an already-compromised macOS or Windows system
 - Social engineering
 - Provider-side outages, pricing, or policy decisions
 - Vulnerabilities in third-party models or providers
@@ -49,28 +54,27 @@ a protection the code does not have yet.
 
 | Commitment | Status |
 | --- | --- |
-| API keys are stored in the macOS Keychain, never in the config file or logs | **Implemented** |
-| Keys live only in the main process; the highlighter and browser extension never receive them | **Implemented** |
+| API keys are stored in the OS credential store (macOS Keychain, Windows Credential Manager), never in the config file or logs | **Implemented** (login Keychain, not the Data Protection keychain) |
+| Keys are read only by the provider layer; the overlay and other webviews never receive them | **Implemented** — the overlay now runs in the main process, so this is enforced by code, not by a process boundary |
 | The app makes network requests only to user-configured provider hosts | **Implemented** |
 | No telemetry or third-party analytics by default | **Implemented** |
-| Secure input fields are never read or modified | **Implemented** |
-| Apps on the block list are never read or sent to a provider | **Implemented** |
+| Secure input fields (macOS) and password fields (Windows) are never read or modified | **Implemented** |
+| Apps on the block list are never read or sent to a provider | **Implemented** in the backend; the list is empty by default and the Studio UI has no control for it yet |
 | The usage log records metadata only, never your text | **Implemented** |
-| Every outbound request is recorded in a local network log | **Implemented** |
-| The local bridge binds to `127.0.0.1`, requires a pairing token, and checks the `Origin` | **Planned (M3)** — no bridge server exists yet |
+| Every outbound request is recorded in a local network log | **Partial** — chat requests and key checks are logged; the preset model-list lookup is not, and the Studio UI has no log viewer yet |
+| The local bridge binds to `127.0.0.1`, requires a pairing token, and checks the `Origin` | **Planned (M3)** — no browser bridge exists yet. The macOS Apple on-device bridge on `127.0.0.1:11535` refuses browser requests but has no token |
 | Updates are signed and verified before installation | **Planned (M5)** — the updater is removed for now, so there is no unsigned-update path |
 | Voice samples are encrypted at rest | **Planned** — the current build stores only the aggregate style card, in a plain local file |
 | Deleting a sample/profile cascades to derived data | **Implemented for the profile**; per-sample deletion arrives with M3 uploads |
-| Only the style card is sent to providers, with a preview | **Implemented** — no excerpts are sent yet |
+| Only the style card is sent to providers, with a preview | **Partial** — only the style card is sent and no excerpts; the preview exists as a backend command but not in the Studio UI |
 
 The inherited Harper code has been reviewed: see
 [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md). It found and fixed three
 high-severity defects in the write path — clipboard data loss, a paste
 read-back that accepted a corrupted result, and a default request the default
-model rejected with an HTTP 400 — and left one medium finding open for the
-M3 browser bridge: the IPC protocol has no frame-size limit and no version
-envelope yet, which it will need before the transport becomes a network
-surface.
+model rejected with an HTTP 400 — and left one medium item open for the M3
+browser bridge: it needs a frame-size limit and a version envelope. The
+Windows shell has not been reviewed yet (§10 of that document).
 
 ## Threat model
 

@@ -1,6 +1,9 @@
 # Pinned upstream source for the M0 fork.
-# The source is not vendored into this repository; fetch it with
-# ./scripts/fetch-upstream.sh into .upstream/harper.
+# The subset of Harper the app builds (harper-core, harper-brill,
+# harper-pos-utils, harper-dictionary-wordlist) is vendored in vendor/harper,
+# with the deliberate patches listed in vendor/harper/README.md and the
+# UPSTREAM.md divergence log. The full upstream tree, for reference and diffs,
+# is fetched with ./scripts/fetch-upstream.sh into .upstream/harper.
 
 [harper]
 tag = "v2.13.0"

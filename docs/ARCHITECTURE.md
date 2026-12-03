@@ -98,6 +98,16 @@ The trust boundary is deliberate: **the main process owns secrets and network; t
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+> **Current implementation (December 2026).** The two-process design below
+> is how the fork started. The overlay now runs **in the main process**: a
+> non-activating Tauri webview window (`elo-overlay`) driven by supervised
+> threads (`crates/elocutio-desktop/src/elo_overlay.rs`,
+> `highlighter_service/mod.rs`). There is no highlighter subprocess, no stdio
+> IPC, and no `BridgeServer` yet. Keys and network still live only in the
+> provider layer and are never handed to a webview, but that separation is now
+> a code property rather than an OS process boundary. The diagram and table
+> are kept as the design rationale. See `docs/SECURITY-REVIEW.md` (N-3, I-1).
+
 ### Why two processes
 
 | Concern | Main | Highlighter |
@@ -155,43 +165,55 @@ Elocutio is not affiliated with or endorsed by Automattic.
 
 ### 4.3 Workspace
 
+The repository as it is on `main`. The root `Cargo.toml` workspace holds the
+platform-agnostic crates; the desktop crate and the two app shells are
+separate cargo projects (excluded from the root workspace so Linux CI does not
+need WebKitGTK), each built with `--manifest-path`.
+
 ```
 elocutio/
-├── Cargo.toml                 # workspace
-├── LICENSE / NOTICE / UPSTREAM.md
-├── harper-core/               # vendored
-├── harper-*/                  # vendored path deps
-├── apps/
-│   ├── macos/                  # v1: forked Harper shell
-│   │   ├── src-tauri/
-│   │   │   ├── Cargo.toml
-│   │   │   ├── tauri.conf.json
-│   │   │   └── src/
-│   │   │       ├── main.rs
-│   │   │       ├── tray.rs
-│   │   │       ├── config/
-│   │   │       ├── command/    # Tauri commands
-│   │   │       ├── llm/        # coordinator, IPC, events
-│   │   │       ├── store/
-│   │   │       ├── bridge/
-│   │   │       └── (inherited) mac_broker/, highlighter/, ...
-│   │   └── src/                # Svelte UI
-│   ├── windows/                # post-v1: Tauri + UIA
-│   ├── ios/                    # planned: SwiftUI + keyboard/share
-│   └── android/                # planned: Compose + IME/accessibility
+├── Cargo.toml                    # root workspace: the platform-agnostic crates
+├── package.json / pnpm-workspace.yaml   # apps/*, extensions/*, packages/*
+├── LICENSE / NOTICE / UPSTREAM.md / upstream.lock
 ├── crates/
 │   ├── elocutio-core/
 │   ├── elocutio-analysis/
 │   ├── elocutio-llm/
-│   ├── elocutio-voice/         # samples, traits, style card, feedback
+│   ├── elocutio-voice/           # samples, traits, style card, feedback
 │   ├── elocutio-store/
 │   ├── elocutio-bridge/
-│   └── elocutio-platform/      # shared capture/injection/overlay traits
+│   ├── elocutio-platform/        # shared capture/injection/overlay traits
+│   └── elocutio-desktop/         # shared Tauri backend for macOS and Windows
+│       └── src/
+│           ├── lib.rs            # app setup, DesktopHooks, shortcuts
+│           ├── commands.rs       # Tauri commands
+│           ├── config/           # config.json, integrations, block list
+│           ├── openrouter.rs     # providers, keys (keyring), rewrites
+│           ├── llm/              # HTTP and SSE clients, network logging
+│           ├── elo_overlay.rs    # in-process overlay (webview + threads)
+│           ├── highlighter_service/  # start/stop facade for the overlay
+│           ├── os_broker.rs      # the trait each platform broker implements
+│           ├── personalization_db.rs # elocutio.sqlite3
+│           └── ...               # undo, rewrite, usage, voice, network_log, tray
+├── packages/
+│   └── desktop-ui/               # shared Svelte UI (@elocutio/desktop-ui)
+├── apps/
+│   ├── macos/                    # @elocutio/macos
+│   │   └── src-tauri/src/
+│   │       ├── main.rs
+│   │       ├── mac_broker/       # Accessibility read/write, app catalog
+│   │       ├── pasteboard.rs     # transient NSPasteboard writes and restore
+│   │       └── apple_fm_bridge.rs  # 127.0.0.1:11535 on-device model bridge
+│   ├── windows/                  # @elocutio/windows (pre-release)
+│   │   └── src-tauri/src/
+│   │       ├── main.rs
+│   │       └── windows_broker/   # UI Automation, clipboard, Win32 overlay glue
+│   ├── ios/                      # planned: SwiftUI + keyboard/share
+│   └── android/                  # planned: Compose + IME/accessibility
+├── vendor/harper/                # vendored harper-core subset
 ├── extensions/
-│   ├── chrome/
-│   ├── safari/                 # later
-│   └── firefox/                # later
-├── tools/fake-provider/
+│   └── chrome/                   # planned (M3); README only
+├── progress/                     # progress ledger and dashboard
 └── scripts/
 ```
 
@@ -495,13 +517,19 @@ Retry policy:
 
 ### 6.8 Key management
 
-- macOS Keychain, Data Protection keychain:
-  - `kSecClassGenericPassword`
-  - `kSecUseDataProtectionKeychain: true`
-  - `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`
-  - `kSecAttrSynchronizable: false`
-  - optional `SecAccessControl` with `.userPresence`
-- Service: `app.elocutio.provider.<provider-id>`, account `api-key`.
+- Keys are stored through the [`keyring`](https://crates.io/crates/keyring)
+  crate (`crates/elocutio-desktop/src/openrouter.rs`, `secret_store`):
+  - macOS: `apple-native`, a generic password in the login Keychain. This is
+    **not** the Data Protection keychain; `kSecUseDataProtectionKeychain`,
+    `…ThisDeviceOnly` accessibility, and a `.userPresence` access control are
+    not set. Moving to the Data Protection keychain needs a signed app with a
+    keychain-access-group entitlement and is future work.
+  - Windows: `windows-native`, Windows Credential Manager.
+- Service `app.elocutio.provider.openrouter`, account `api_key`; or service
+  `app.elocutio.provider.openai_compatible`, account `api_key@<host>`, so each
+  OpenAI-compatible host has its own key.
+- Keys read this session are cached in memory so overlay polling does not
+  trigger repeated Keychain prompts.
 - Never log the key; redact `Authorization` headers in diagnostics.
 - Validate with a free probe: OpenRouter `GET /api/v1/key`; other providers `GET /models`.
 - A 1-token completion is an explicit "Test connection" action, not automatic.
@@ -874,6 +902,12 @@ TCC identity:
 
 ## 10. IPC between main and highlighter
 
+> **Superseded.** The highlighter subprocess and its stdio protocol were
+> removed when the overlay moved in-process (see §3). The overlay webview now
+> calls Tauri commands like the other windows. This section is kept because
+> the framing and failure rules below still apply to the planned browser
+> bridge (§11).
+
 Harper already communicates with the highlighter subprocess. Extend the protocol, version it, and test it.
 
 ### 10.1 Framing
@@ -1200,15 +1234,19 @@ The widget reflects the state with a subtle indicator; errors never block typing
 
 ## 14. Security and privacy
 
+This section is the security **design target**. What the code does today,
+and where it falls short of this target, is in [`PRIVACY.md`](PRIVACY.md)
+(including its Known gaps list) and [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md).
+
 ### 14.1 Trust boundaries
 
 | Boundary | Data | Protection |
 | --- | --- | --- |
-| Main ↔ Keychain | API keys | Data Protection Keychain, device-only, non-sync |
+| Main ↔ Keychain | API keys | Target: Data Protection Keychain, device-only, non-sync. Today: login Keychain (macOS) / Credential Manager (Windows) via `keyring` |
 | Main ↔ provider | text chunks, prompts | HTTPS; user-configured host; no proxies by default |
-| Main ↔ highlighter | text, suggestions | Local stdin/stdout; no network |
+| Main ↔ overlay | text, suggestions | In-process webview; Tauri commands limited to the app's own windows; no key |
 | Main ↔ extension | text, suggestions, token | Loopback WS; pairing token; Origin allowlist |
-| Main ↔ disk | usage, config, rules | File permissions 0600; no text by default |
+| Main ↔ disk | usage, config, rules | Target: file permissions 0600, no text by default. Today: default permissions, and the undo, rewrite, and suggestion-cache files hold text |
 
 ### 14.2 Threats
 
@@ -1357,7 +1395,7 @@ Entitlements: no App Sandbox. Avoid unnecessary entitlements. Do not disable lib
 | 5 | Harper build in our workspace | Clean build <15 min; tests pass | Extract smaller workspace; pin crates |
 | 6 | Tauri updater + notarization | Signed DMG installs and updates on a clean Mac | Sparkle or manual update |
 | 7 | LLM latency end-to-end | Haiku p50 <2 s for 150 words | Cheaper model/streaming/caching |
-| 8 | Keychain Data Protection | Key stored, readable after restart, not in login keychain | Security framework wrapper |
+| 8 | Keychain Data Protection | Key stored, readable after restart, not in login keychain | Security framework wrapper. **Not done:** the app uses `keyring` `apple-native`, which writes to the login keychain |
 | 9 | Voice ingestion + copy guard | 3 docx/txt samples → style card → preview rewrite with 0 eight-gram overlaps | Feature-based profile only; PDF later |
 
 If spikes 1–3 fail, switch to Option B (native Swift) before building the LLM layer deeply.

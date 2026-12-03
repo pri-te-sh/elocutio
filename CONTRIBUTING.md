@@ -18,14 +18,25 @@ Look for issues labelled `good first issue` and `help wanted`.
 
 ## Development setup
 
-Prerequisites:
+Prerequisites on every platform:
+
+- Rust 1.98+ via rustup (the pinned version is in `rust-toolchain.toml`)
+- Node.js 22+ and pnpm 11+
+- Python 3.11+ (docs and progress checks)
+- Tauri 2 prerequisites for your OS: <https://tauri.app/start/prerequisites/>
+- `just` (optional, recommended; the recipes assume a Bash shell)
+
+For the macOS app:
 
 - macOS 14+ with Xcode Command Line Tools
 - Full Xcode (recommended; required for signing/notarization)
-- Rust 1.98+ via rustup (the pinned version is in `rust-toolchain.toml`)
-- Node.js 22+ and pnpm 11+
-- Tauri 2 prerequisites: <https://tauri.app/start/prerequisites/>
-- `just` (optional, recommended: `brew install just`)
+
+For the Windows app (pre-release, see [`apps/windows/README.md`](apps/windows/README.md)):
+
+- Windows 11 with the Microsoft C++ Build Tools and WebView2 (both covered by the Tauri prerequisites)
+
+The root workspace checks (`just check`) run on macOS, Linux, or Windows. Each
+app can only be built on its own OS.
 
 ```bash
 git clone git@github.com:pri-te-sh/elocutio.git
@@ -46,6 +57,7 @@ Useful tasks:
 | `just macos-check` | Type-check the macOS frontend and Tauri backend |
 | `just macos-build` | Build an unsigned debug `Elocutio.app` |
 | `just macos-dev` | Run the macOS shell in development mode |
+| `just macos-release` | Build an optimized app and DMG for this Mac |
 | `just assets` | Regenerate app/platform icons from brand sources |
 | `just fetch-upstream` | Shallow-clone Harper v2.13.0 into `.upstream/` |
 | `just dev-cert` | Create a stable self-signed certificate for TCC |
@@ -53,7 +65,7 @@ Useful tasks:
 | `just progress-serve` | Serve the live progress dashboard |
 | `just progress-check` | Validate the progress ledger and run its tests |
 
-Without `just`:
+Without `just`, the root workspace checks are:
 
 ```bash
 cargo fmt --all -- --check
@@ -65,7 +77,33 @@ python3 -m unittest discover -s scripts -p "test_*.py"
 pnpm format:check
 ```
 
-The macOS M0 developer shell is buildable. macOS will prompt for Accessibility at runtime; development builds should use the stable self-signed certificate so TCC does not reset on every rebuild. Chrome/Mail support and system-wide AI rewrite are still open — see [M0 verification](docs/M0-VERIFICATION.md).
+`crates/elocutio-desktop` and the app shells are separate cargo projects,
+excluded from the root workspace, so `cargo test --all` does not build them.
+Check them on the OS they target:
+
+```bash
+# Shared desktop backend (macOS or Windows)
+cargo test --manifest-path crates/elocutio-desktop/Cargo.toml
+
+# macOS app
+pnpm --filter @elocutio/macos check
+pnpm --filter @elocutio/macos build
+cargo clippy --manifest-path apps/macos/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path apps/macos/src-tauri/Cargo.toml
+
+# Windows app
+pnpm --filter @elocutio/windows check
+pnpm --filter @elocutio/windows build
+cargo clippy --manifest-path apps/windows/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path apps/windows/src-tauri/Cargo.toml
+```
+
+Build the frontend (`pnpm --filter @elocutio/<os> build`) before the app's
+cargo commands: Tauri embeds the built UI. The `macos-app.yml` and
+`windows-app.yml` workflows run these on pull requests that touch the app or
+the shared code.
+
+The macOS app builds and runs. macOS will prompt for Accessibility at runtime; development builds should use the stable self-signed certificate so TCC does not reset on every rebuild. The overlay is not yet supported in Chrome or Mail — see [M0 verification](docs/M0-VERIFICATION.md). The Windows app builds from source as a pre-release; see [`apps/windows/README.md`](apps/windows/README.md).
 
 ## Repository layout
 
@@ -77,13 +115,16 @@ crates/elocutio-voice      local voice profiles and style cards
 crates/elocutio-store      SQLite schema and repositories
 crates/elocutio-bridge     browser-extension protocol
 crates/elocutio-platform   shared capture/injection/overlay traits
-apps/macos                 forked Harper macOS shell (M0, buildable)
-vendor/harper              vendored harper-core subset (Apache-2.0)
-apps/windows               Windows shell (post-v1)
+crates/elocutio-desktop    shared Tauri backend for macOS and Windows (own cargo project)
+packages/desktop-ui        shared Svelte UI (@elocutio/desktop-ui)
+apps/macos                 macOS shell: Accessibility broker, pasteboard, Apple model bridge
+apps/windows               Windows shell: UI Automation broker, clipboard (pre-release)
 apps/ios                   iOS app + keyboard extension (planned)
 apps/android               Android app + accessibility service (planned)
-extensions/chrome          Manifest V3 extension (M3)
+vendor/harper              vendored harper-core subset (Apache-2.0)
+extensions/chrome          Manifest V3 extension (planned, M3)
 docs/                      audit, plan, architecture, prompts, privacy
+progress/                  progress ledger and dashboard
 research/                  source material and citations
 scripts/                   bootstrap, docs check, signing, upstream fetch
 ```

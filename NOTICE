@@ -16,5 +16,6 @@ Apache License, Version 2.0.
 Elocutio is not affiliated with, endorsed by, or sponsored by Automattic.
 "Harper" is a trademark of its owner and is used here only for attribution.
 
-Third-party dependencies retain their own licenses; see the generated
-third-party notices for the full list.
+Third-party dependencies retain their own licenses. They are listed in
+Cargo.lock, apps/*/src-tauri/Cargo.lock, and pnpm-lock.yaml; a generated
+third-party notices file is not produced yet.

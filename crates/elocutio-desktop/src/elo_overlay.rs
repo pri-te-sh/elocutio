@@ -82,6 +82,179 @@ impl EloRect {
     }
 }
 
+/// Converts a physical Win32 monitor rectangle and DPI scale factor (`dpi / 96.0`) to logical
+/// overlay coordinates `(x, y, width, height)`.
+pub fn physical_to_logical_monitor_rect(
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    scale: f64,
+) -> (f64, f64, f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (
+        f64::from(phys_x) / scale,
+        f64::from(phys_y) / scale,
+        (f64::from(phys_w) / scale).max(800.0),
+        (f64::from(phys_h) / scale).max(600.0),
+    )
+}
+
+/// Interprets an environment variable value for `ELOCUTIO_WINDOWS_DEBUG`.
+pub fn is_truthy_debug_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Whether verbose Windows overlay/UIA diagnostic logging is enabled (`ELOCUTIO_WINDOWS_DEBUG=1`).
+pub fn windows_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        is_truthy_debug_env(std::env::var("ELOCUTIO_WINDOWS_DEBUG").ok().as_deref())
+    })
+}
+
+const WINDOW_MOVEMENT_SETTLE_DELAY: Duration = Duration::from_millis(280);
+const WINDOW_FRAME_EPSILON: f64 = 1.5;
+
+/// Snapshot of a target window's outer screen rectangle used to detect dragging/resizing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowFrame {
+    pub fn from_rect(rect: crate::rect::Rect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
+    pub fn changed_significantly(self, other: Self) -> bool {
+        (self.x - other.x).abs() > WINDOW_FRAME_EPSILON
+            || (self.y - other.y).abs() > WINDOW_FRAME_EPSILON
+            || (self.width - other.width).abs() > WINDOW_FRAME_EPSILON
+            || (self.height - other.height).abs() > WINDOW_FRAME_EPSILON
+    }
+}
+
+/// Tracks foreground target window moves/resizes across polls with a short settle debounce.
+#[derive(Debug, Default)]
+pub struct WindowMovementState {
+    tracked_hwnd: isize,
+    last_frame: Option<WindowFrame>,
+    moving_until: Option<Instant>,
+}
+
+impl WindowMovementState {
+    pub fn clear(&mut self) {
+        self.tracked_hwnd = 0;
+        self.last_frame = None;
+        self.moving_until = None;
+    }
+
+    /// Observes the target window's current frame and OS move/size flag.
+    /// Returns `true` while the overlay should remain hidden and suppressed.
+    pub fn observe(
+        &mut self,
+        hwnd: isize,
+        frame: WindowFrame,
+        os_moving: bool,
+        now: Instant,
+    ) -> bool {
+        if hwnd == 0 {
+            self.clear();
+            return false;
+        }
+        if self.tracked_hwnd != hwnd {
+            self.tracked_hwnd = hwnd;
+            self.last_frame = Some(frame);
+            self.moving_until = if os_moving {
+                Some(now + WINDOW_MOVEMENT_SETTLE_DELAY)
+            } else {
+                None
+            };
+            return os_moving;
+        }
+
+        let frame_moved = self
+            .last_frame
+            .is_some_and(|prev| prev.changed_significantly(frame));
+        self.last_frame = Some(frame);
+
+        if os_moving || frame_moved {
+            self.moving_until = Some(now + WINDOW_MOVEMENT_SETTLE_DELAY);
+            return true;
+        }
+
+        match self.moving_until {
+            Some(until) if now < until => true,
+            _ => {
+                self.moving_until = None;
+                false
+            }
+        }
+    }
+}
+
+fn snapshot_state_hash(
+    snapshot: &EloOverlaySnapshot,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshot.field_active.hash(&mut hasher);
+    snapshot.app_bundle_id.hash(&mut hasher);
+    (mon_x as i32).hash(&mut hasher);
+    (mon_y as i32).hash(&mut hasher);
+    (mon_w as i32).hash(&mut hasher);
+    (mon_h as i32).hash(&mut hasher);
+    snapshot.alerts.len().hash(&mut hasher);
+    for a in &snapshot.alerts {
+        a.id.hash(&mut hasher);
+        a.message.hash(&mut hasher);
+        a.category.hash(&mut hasher);
+        (a.rect.x as i32).hash(&mut hasher);
+        (a.rect.y as i32).hash(&mut hasher);
+    }
+    if let Some(fr) = snapshot.field_rect {
+        (fr.x as i32).hash(&mut hasher);
+        (fr.y as i32).hash(&mut hasher);
+        (fr.width as i32).hash(&mut hasher);
+        (fr.height as i32).hash(&mut hasher);
+    }
+    if let Some(wr) = snapshot.widget_rect {
+        (wr.x as i32).hash(&mut hasher);
+        (wr.y as i32).hash(&mut hasher);
+    }
+    if let Some(selection) = &snapshot.selection {
+        selection.char_start.hash(&mut hasher);
+        selection.char_end.hash(&mut hasher);
+    }
+    for fix in &snapshot.sentence_fixes {
+        fix.id.hash(&mut hasher);
+        fix.corrected.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// One replacement option for an alert.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EloSuggestion {
@@ -109,6 +282,15 @@ pub struct EloAlert {
     pub rect: EloRect,
     /// The whole-sentence correction this alert belongs to, when its sentence has one.
     pub sentence_fix_id: Option<String>,
+    /// `"local"` or `"llm"`.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub example_incorrect: Option<String>,
+    #[serde(default)]
+    pub example_correct: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// The text the user has selected in the active field.
@@ -162,6 +344,14 @@ pub struct EloOverlaySnapshot {
     pub tone: Option<String>,
     pub score: u32,
     pub word_count: usize,
+    #[serde(default)]
+    pub sentence_count: usize,
+    #[serde(default)]
+    pub readability_score: f64,
+    #[serde(default)]
+    pub readability_label: String,
+    #[serde(default)]
+    pub revision: u64,
     pub source_text: String,
     /// The selection in the active field; the widget only shows while there is one.
     pub selection: Option<EloSelection>,
@@ -217,6 +407,8 @@ struct SharedOverlayState {
     monitor_origin: (f64, f64),
     monitor_size: (f64, f64),
     main_display_height: f64,
+    #[cfg(target_os = "windows")]
+    physical_monitor_rect: (i32, i32, i32, i32),
     studio_launch: StudioLaunchState,
     command_tx: Option<Sender<OverlayCommand>>,
 }
@@ -235,6 +427,8 @@ impl Default for SharedOverlayState {
             monitor_origin: (0.0, 0.0),
             monitor_size: (1728.0, 1117.0),
             main_display_height: 1117.0,
+            #[cfg(target_os = "windows")]
+            physical_monitor_rect: (0, 0, 1920, 1080),
             studio_launch: StudioLaunchState::default(),
             command_tx: None,
         }
@@ -473,6 +667,7 @@ pub fn set_overlay_input_focus(focused: bool) {
             if focused {
                 if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
                     remember_windows_input_target();
+                    let _ = overlay_win.set_focusable(true);
                     let _ = overlay_win.set_ignore_cursor_events(false);
                     IGNORING_CURSOR.store(false, Ordering::Relaxed);
                     let _ = overlay_win.set_focus();
@@ -480,6 +675,7 @@ pub fn set_overlay_input_focus(focused: bool) {
                 }
             } else {
                 if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    let _ = overlay_win.set_focusable(false);
                     let _ = overlay_win.set_ignore_cursor_events(true);
                     IGNORING_CURSOR.store(true, Ordering::Relaxed);
                 }
@@ -803,15 +999,25 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         return Ok(existing);
     }
 
+    #[cfg(target_os = "windows")]
+    let WindowsMonitorBounds {
+        logical: (mon_x, mon_y, mon_w, mon_h, main_h),
+        physical: phys_rect,
+    } = resolve_windows_monitor_bounds(app, None, None);
+    #[cfg(not(target_os = "windows"))]
     let (mon_x, mon_y, mon_w, mon_h, main_h) = active_display_quartz_bounds(app, None, None);
     {
         let mut guard = lock_state();
         guard.monitor_origin = (mon_x, mon_y);
         guard.monitor_size = (mon_w, mon_h);
         guard.main_display_height = main_h;
+        #[cfg(target_os = "windows")]
+        {
+            guard.physical_monitor_rect = phys_rect;
+        }
     }
 
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         "elo-overlay",
         WebviewUrl::App("index.html#elo-overlay".into()),
@@ -827,8 +1033,12 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .accept_first_mouse(true)
     .resizable(false)
     .shadow(false)
-    .visible(false)
-    .build()?;
+    .visible(false);
+
+    #[cfg(target_os = "windows")]
+    let builder = builder.focusable(false);
+
+    let window = builder.build()?;
 
     let _ = window.set_ignore_cursor_events(true);
     IGNORING_CURSOR.store(true, Ordering::Relaxed);
@@ -839,7 +1049,14 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         configure_macos_overlay_nswindow(app, &window, mon_x, mon_y, mon_w, mon_h, main_h);
     }
     #[cfg(target_os = "windows")]
-    configure_windows_overlay_hwnd(app, &window, mon_x, mon_y, mon_w, mon_h);
+    configure_windows_overlay_hwnd(
+        app,
+        &window,
+        phys_rect.0,
+        phys_rect.1,
+        phys_rect.2,
+        phys_rect.3,
+    );
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = window.show();
 
@@ -1032,37 +1249,6 @@ fn active_display_quartz_bounds(
 }
 
 /// Converts a monitor rectangle in physical pixels to the logical coordinates the Windows broker
-/// reports, which divide physical pixels by the monitor's DPI scale.
-#[cfg(any(target_os = "windows", test))]
-fn physical_to_logical_monitor_rect(
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    scale: f64,
-) -> (f64, f64, f64, f64) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    (
-        f64::from(x) / scale,
-        f64::from(y) / scale,
-        f64::from(width) / scale,
-        f64::from(height) / scale,
-    )
-}
-
-/// The monitor the overlay last covered, in logical units (what the rest of the overlay uses)
-/// and physical pixels (what `SetWindowPos` needs).
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy)]
-struct WindowsMonitorBounds {
-    logical: (f64, f64, f64, f64),
-    physical: (i32, i32, i32, i32),
-}
-
 #[cfg(target_os = "windows")]
 static LAST_WINDOWS_MONITOR: StdMutex<Option<WindowsMonitorBounds>> = StdMutex::new(None);
 
@@ -1099,7 +1285,7 @@ fn windows_physical_bounds(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (i
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(bounds) = last {
-        let (lx, ly, lw, lh) = bounds.logical;
+        let (lx, ly, lw, lh, _) = bounds.logical;
         if close(lx, mon_x) && close(ly, mon_y) && close(lw, mon_w) && close(lh, mon_h) {
             return bounds.physical;
         }
@@ -1121,33 +1307,52 @@ fn windows_physical_bounds(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (i
 /// underlines on any scaled monitor that is not at the desktop origin, so the physical
 /// rectangle is converted here and kept for `SetWindowPos`.
 #[cfg(target_os = "windows")]
-fn active_display_quartz_bounds(
+#[derive(Clone, Copy)]
+struct WindowsMonitorBounds {
+    logical: (f64, f64, f64, f64, f64),
+    physical: (i32, i32, i32, i32),
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_monitor_bounds(
     app: &AppHandle,
     target_rect: Option<Rect>,
     fallback_cursor: Option<egui::Pos2>,
-) -> (f64, f64, f64, f64, f64) {
+) -> WindowsMonitorBounds {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_hmon = if !fg_hwnd.0.is_null() {
+        Some(unsafe { MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST) })
+    } else {
+        None
     };
 
     let broker_scale = windows_foreground_scale();
     let to_physical = |value: f64| (value * broker_scale).round() as i32;
-    let pt = if let Some(target) = target_rect {
-        POINT {
+    let hmon = if let Some(target) = target_rect {
+        let pt = POINT {
             x: to_physical(target.x + target.width * 0.5),
             y: to_physical(target.y + target.height * 0.5),
-        }
+        };
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
     } else if let Some(cursor) = fallback_cursor {
-        POINT {
+        let pt = POINT {
             x: to_physical(f64::from(cursor.x)),
             y: to_physical(f64::from(cursor.y)),
-        }
+        };
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
     } else {
-        POINT { x: 0, y: 0 }
+        fg_hmon.unwrap_or_else(|| unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        })
     };
 
-    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -1159,28 +1364,46 @@ fn active_display_quartz_bounds(
             (mi.rcMonitor.right - mi.rcMonitor.left).max(1),
             (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1),
         );
-        let logical = physical_to_logical_monitor_rect(
+        let (lx, ly, lw, lh) = physical_to_logical_monitor_rect(
             physical.0,
             physical.1,
             physical.2,
             physical.3,
             windows_monitor_scale(hmon),
         );
+        let bounds = WindowsMonitorBounds {
+            logical: (lx, ly, lw, lh, lh),
+            physical,
+        };
         *LAST_WINDOWS_MONITOR
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            Some(WindowsMonitorBounds { logical, physical });
-        let (lx, ly, lw, lh) = logical;
-        (lx, ly, lw, lh, lh)
+            .unwrap_or_else(PoisonError::into_inner) = Some(bounds);
+        bounds
     } else if let Ok(Some(monitor)) = app.primary_monitor() {
         let scale = monitor.scale_factor().max(1.0);
         let pos = monitor.position();
         let size = monitor.size();
-        let w = (f64::from(size.width) / scale).max(800.0);
-        let h = (f64::from(size.height) / scale).max(600.0);
-        (f64::from(pos.x) / scale, f64::from(pos.y) / scale, w, h, h)
+        let (lx, ly, lw, lh) = physical_to_logical_monitor_rect(
+            pos.x,
+            pos.y,
+            i32::try_from(size.width).unwrap_or(1920),
+            i32::try_from(size.height).unwrap_or(1080),
+            scale,
+        );
+        WindowsMonitorBounds {
+            logical: (lx, ly, lw, lh, lh),
+            physical: (
+                pos.x,
+                pos.y,
+                i32::try_from(size.width).unwrap_or(1920),
+                i32::try_from(size.height).unwrap_or(1080),
+            ),
+        }
     } else {
-        (0.0, 0.0, 1920.0, 1080.0, 1080.0)
+        WindowsMonitorBounds {
+            logical: (0.0, 0.0, 1920.0, 1080.0, 1080.0),
+            physical: (0, 0, 1920, 1080),
+        }
     }
 }
 
@@ -1544,22 +1767,23 @@ static PREV_WND_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomic
 fn configure_windows_overlay_hwnd(
     app: &AppHandle,
     window: &WebviewWindow,
-    mon_x: f64,
-    mon_y: f64,
-    mon_w: f64,
-    mon_h: f64,
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
 ) {
     let win = window.clone();
-    let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowLongW,
-            HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-            ShowWindow, WM_MOUSEACTIVATE, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, STYLESTRUCT, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowLongW,
+            SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_STYLECHANGING, WNDPROC,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
+        let _ = win.set_focusable(false);
         let Ok(hwnd) = win.hwnd() else {
             return;
         };
@@ -1592,6 +1816,21 @@ fn configure_windows_overlay_hwnd(
                         LRESULT(MA_NOACTIVATE as isize)
                     }
                 } else {
+                    if msg == WM_STYLECHANGING
+                        && wparam.0 == (GWL_EXSTYLE.0 as usize)
+                        && lparam.0 != 0
+                    {
+                        // tao's WindowState::apply_diff rewrites GWL_EXSTYLE from scratch when
+                        // toggling WS_EX_TRANSPARENT | WS_EX_LAYERED; keep WS_EX_TOOLWINDOW
+                        // (and WS_EX_NOACTIVATE while input isn't focused) intact.
+                        unsafe {
+                            let styles = &mut *(lparam.0 as *mut STYLESTRUCT);
+                            styles.styleNew |= WS_EX_TOOLWINDOW.0;
+                            if !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed) {
+                                styles.styleNew |= WS_EX_NOACTIVATE.0;
+                            }
+                        }
+                    }
                     let prev = PREV_WND_PROC.load(Ordering::Relaxed);
                     if prev != 0 {
                         unsafe {
@@ -1616,7 +1855,26 @@ fn configure_windows_overlay_hwnd(
                 PREV_WND_PROC.store(old_proc, Ordering::SeqCst);
             }
 
+            // Transition tao's internal WindowFlags::VISIBLE = true so set_ignore_cursor_events
+            // never hides the window via ShowWindow(SW_HIDE), and keep focusable=false so
+            // tao shows with SW_SHOWNOACTIVATE.
+            let _ = win.show();
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] overlay hwnd configured: phys=({phys_x}, {phys_y}, {phys_w}x{phys_h})"
+                );
+            }
         }
     });
 }
@@ -1624,13 +1882,12 @@ fn configure_windows_overlay_hwnd(
 #[cfg(target_os = "windows")]
 fn sync_overlay_window_to_display(
     app: &AppHandle,
-    mon_x: f64,
-    mon_y: f64,
-    mon_w: f64,
-    mon_h: f64,
-    main_h: f64,
+    logical_bounds: (f64, f64, f64, f64, f64),
+    phys_rect: (i32, i32, i32, i32),
     force_order_front: bool,
 ) {
+    let (mon_x, mon_y, mon_w, mon_h, main_h) = logical_bounds;
+    let (phys_x, phys_y, phys_w, phys_h) = phys_rect;
     let mut needs_update = force_order_front;
     {
         let mut guard = lock_state();
@@ -1638,13 +1895,19 @@ fn sync_overlay_window_to_display(
             || (guard.monitor_origin.1 - mon_y).abs() > 0.5
             || (guard.monitor_size.0 - mon_w).abs() > 0.5
             || (guard.monitor_size.1 - mon_h).abs() > 0.5
-            || (guard.main_display_height - main_h).abs() > 0.5;
+            || (guard.main_display_height - main_h).abs() > 0.5
+            || guard.physical_monitor_rect != phys_rect;
         if changed {
             guard.monitor_origin = (mon_x, mon_y);
             guard.monitor_size = (mon_w, mon_h);
             guard.main_display_height = main_h;
+            guard.physical_monitor_rect = phys_rect;
             needs_update = true;
-            eprintln!("elo overlay display synced: windows=({mon_x}, {mon_y}, {mon_w}x{mon_h})");
+            if windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] overlay display synced: logical=({mon_x:.1}, {mon_y:.1}, {mon_w:.1}x{mon_h:.1}) phys=({phys_x}, {phys_y}, {phys_w}x{phys_h})"
+                );
+            }
         }
     }
 
@@ -1658,9 +1921,13 @@ fn sync_overlay_window_to_display(
     let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::UI::WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+            ShowWindow,
         };
 
+        if !win.is_visible().unwrap_or(true) {
+            let _ = win.show();
+        }
         let Ok(hwnd) = win.hwnd() else {
             return;
         };
@@ -1675,6 +1942,7 @@ fn sync_overlay_window_to_display(
                 phys_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     });
 }
@@ -1752,6 +2020,7 @@ fn sentence_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     };
     for (index, &c) in chars.iter().enumerate() {
         let ends_sentence = c == '\n'
+            || c == '\r'
             || (matches!(c, '.' | '!' | '?')
                 && chars.get(index + 1).is_none_or(|next| next.is_whitespace()));
         if ends_sentence {
@@ -2131,7 +2400,132 @@ fn remove_alert_from_snapshot(alert_id: &str) {
     }
 }
 
-type ActiveLints = Vec<(String, ActionableLint, Vec<Suggestion>)>;
+enum ActiveAlertEntry {
+    BrokerLint {
+        id: String,
+        actionable: ActionableLint,
+        suggestions: Vec<Suggestion>,
+        pid: i32,
+        revision: u64,
+        original: String,
+        context_before: String,
+        context_after: String,
+    },
+    SpanReplacement {
+        id: String,
+        rule_name: String,
+        category: String,
+        char_start: usize,
+        char_end: usize,
+        original: String,
+        context_before: String,
+        context_after: String,
+        replacements: Vec<String>,
+        pid: i32,
+        revision: u64,
+    },
+}
+
+impl ActiveAlertEntry {
+    fn id(&self) -> &str {
+        match self {
+            Self::BrokerLint { id, .. } | Self::SpanReplacement { id, .. } => id,
+        }
+    }
+}
+
+type ActiveLints = Vec<ActiveAlertEntry>;
+
+/// Verifies that `[expected_start, expected_end)` in `live_text` still holds `expected_original`,
+/// or uniquely remaps the span using surrounding context after an unrelated edit elsewhere.
+pub fn verify_or_remap_span(
+    live_text: &str,
+    expected_start: usize,
+    expected_end: usize,
+    expected_original: &str,
+    context_before: &str,
+    context_after: &str,
+) -> Option<(usize, usize)> {
+    let wanted: Vec<char> = expected_original.chars().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = live_text.chars().collect();
+    if expected_end <= chars.len()
+        && expected_start < expected_end
+        && chars[expected_start..expected_end] == wanted[..]
+    {
+        return Some((expected_start, expected_end));
+    }
+
+    let before_tail: Vec<char> = context_before
+        .chars()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let after_head: Vec<char> = context_after.chars().take(12).collect();
+
+    let mut matches = Vec::new();
+    let len = wanted.len();
+    if chars.len() < len {
+        return None;
+    }
+    for start in 0..=chars.len() - len {
+        let end = start + len;
+        if chars[start..end] != wanted[..] {
+            continue;
+        }
+        let before_ok = before_tail.is_empty()
+            || (start >= before_tail.len()
+                && chars[start - before_tail.len()..start] == before_tail[..]);
+        let after_ok = after_head.is_empty()
+            || (end + after_head.len() <= chars.len()
+                && chars[end..end + after_head.len()] == after_head[..]);
+        if ((!before_tail.is_empty() || !after_head.is_empty()) && (before_ok || after_ok))
+            || (before_tail.is_empty() && after_head.is_empty())
+        {
+            matches.push((start, end));
+        }
+    }
+
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+fn verify_live_target(
+    broker: &mut DynBroker,
+    expected_pid: i32,
+    expected_start: usize,
+    expected_end: usize,
+    expected_original: &str,
+    context_before: &str,
+    context_after: &str,
+) -> Option<(String, usize, usize)> {
+    if expected_pid > 0
+        && let Some(live_pid) = broker.focused_pid()
+        && live_pid != expected_pid
+    {
+        return None;
+    }
+    let live_text = broker
+        .active_field_text()
+        .or_else(|| broker.focused_text().ok().flatten().map(|ft| ft.text))?;
+    let (start, end) = verify_or_remap_span(
+        &live_text,
+        expected_start,
+        expected_end,
+        expected_original,
+        context_before,
+        context_after,
+    )?;
+    Some((live_text, start, end))
+}
 
 /// Runs one command from the frontend. Returns whether the field should be re-read right away.
 fn handle_command(
@@ -2145,24 +2539,101 @@ fn handle_command(
             alert_id,
             suggestion_index,
         } => {
-            let Some(pos) = active_lints.iter().position(|(id, _, _)| *id == alert_id) else {
+            let Some(pos) = active_lints.iter().position(|entry| entry.id() == alert_id) else {
+                if windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] ApplyAlert ignored: alert_id={alert_id:?} not in active_lints (len={})",
+                        active_lints.len()
+                    );
+                }
                 return false;
             };
-            let (_, mut actionable, suggestions) = active_lints.remove(pos);
-            if let Some(suggestion) = suggestions
-                .get(suggestion_index)
-                .cloned()
-                .or_else(|| suggestions.first().cloned())
-            {
-                if !broker.records_accepted_edit_on_apply() {
-                    let chars: Vec<char> = actionable.source_text.chars().collect();
-                    let original = actionable.lint.get_str(&chars);
-                    let replacement = suggestion_replacement(&original, &suggestion);
-                    let category = actionable.lint.lint_kind.to_string();
-                    let _ = crate::voice::record_accepted(&original, &replacement, &category);
+            let entry = active_lints.remove(pos);
+            match entry {
+                ActiveAlertEntry::BrokerLint {
+                    mut actionable,
+                    suggestions,
+                    pid,
+                    revision,
+                    original,
+                    context_before,
+                    context_after,
+                    ..
+                } => {
+                    let _ = revision;
+                    let Some((_, _, _)) = verify_live_target(
+                        broker,
+                        pid,
+                        actionable.lint.span.start,
+                        actionable.lint.span.end,
+                        &original,
+                        &context_before,
+                        &context_after,
+                    ) else {
+                        remove_alert_from_snapshot(&alert_id);
+                        return true;
+                    };
+                    if let Some(suggestion) = suggestions
+                        .get(suggestion_index)
+                        .cloned()
+                        .or_else(|| suggestions.first().cloned())
+                    {
+                        if !broker.records_accepted_edit_on_apply() {
+                            let chars: Vec<char> = actionable.source_text.chars().collect();
+                            let orig = actionable.lint.get_str(&chars);
+                            let replacement = suggestion_replacement(&orig, &suggestion);
+                            let category = actionable.lint.lint_kind.to_string();
+                            let _ = crate::voice::record_accepted(&orig, &replacement, &category);
+                        }
+                        actionable.apply_suggestion(suggestion);
+                        let _ = crate::voice::refresh_feedback();
+                    }
                 }
-                actionable.apply_suggestion(suggestion);
-                let _ = crate::voice::refresh_feedback();
+                ActiveAlertEntry::SpanReplacement {
+                    rule_name,
+                    category,
+                    char_start,
+                    char_end,
+                    original,
+                    context_before,
+                    context_after,
+                    replacements,
+                    pid,
+                    revision,
+                    ..
+                } => {
+                    let _ = revision;
+                    let Some((live_text, start, end)) = verify_live_target(
+                        broker,
+                        pid,
+                        char_start,
+                        char_end,
+                        &original,
+                        &context_before,
+                        &context_after,
+                    ) else {
+                        remove_alert_from_snapshot(&alert_id);
+                        return true;
+                    };
+                    if let Some(replacement) = replacements
+                        .get(suggestion_index)
+                        .cloned()
+                        .or_else(|| replacements.first().cloned())
+                    {
+                        let edit = SpanEdit {
+                            start,
+                            end,
+                            text: replacement.clone(),
+                            voice_replacement: Some(replacement),
+                            category,
+                            rule_name: Box::leak(rule_name.into_boxed_str()),
+                        };
+                        if let Err(error) = broker.replace_target_span(&live_text, edit) {
+                            eprintln!("Could not apply alert replacement: {error}");
+                        }
+                        let _ = crate::voice::refresh_feedback();
+                    }
+                }
             }
             if let Ok(cfg) = config.try_lock() {
                 let _ = crate::personalization_db::sync_and_status(&cfg);
@@ -2181,46 +2652,59 @@ fn handle_command(
             true
         }
         OverlayCommand::ApplySentenceFix { fix_id } => {
-            let (fix, source_text) = {
-                let guard = lock_state();
-                (
+            let fix = {
+                let mut guard = lock_state();
+                let found_idx = guard
+                    .snapshot
+                    .sentence_fixes
+                    .iter()
+                    .position(|fix| fix.id == fix_id);
+                let fix = found_idx.map(|idx| guard.snapshot.sentence_fixes.remove(idx));
+                if let Some(ref f) = fix {
                     guard
                         .snapshot
-                        .sentence_fixes
-                        .iter()
-                        .find(|fix| fix.id == fix_id)
-                        .cloned(),
-                    guard.snapshot.source_text.clone(),
-                )
+                        .alerts
+                        .retain(|alert| !f.alert_ids.contains(&alert.id));
+                    if guard.snapshot.alerts.is_empty() {
+                        guard.frontend_card_rect = None;
+                    }
+                }
+                fix
             };
             let Some(fix) = fix else {
+                if windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] ApplySentenceFix ignored: fix_id={fix_id:?} not found"
+                    );
+                }
                 return false;
             };
+            active_lints.retain(|entry| !fix.alert_ids.contains(&entry.id().to_string()));
+            let pid = lock_state().snapshot.pid;
+            let Some((live_text, start, end)) = verify_live_target(
+                broker,
+                pid,
+                fix.char_start,
+                fix.char_end,
+                &fix.original,
+                "",
+                "",
+            ) else {
+                eprintln!("Sentence changed before correction could be applied");
+                return true;
+            };
             let edit = SpanEdit {
-                start: fix.char_start,
-                end: fix.char_end,
+                start,
+                end,
                 text: fix.corrected.clone(),
                 voice_replacement: Some(fix.corrected.clone()),
                 category: "SentenceCorrection".to_string(),
                 rule_name: "SentenceCorrection",
             };
-            if let Err(error) = broker.replace_target_span(&source_text, edit) {
+            if let Err(error) = broker.replace_target_span(&live_text, edit) {
                 eprintln!("Could not apply the sentence correction: {error}");
             }
-            active_lints.retain(|(id, _, _)| !fix.alert_ids.contains(id));
             let _ = crate::voice::refresh_feedback();
-            let mut guard = lock_state();
-            guard
-                .snapshot
-                .alerts
-                .retain(|alert| !fix.alert_ids.contains(&alert.id));
-            guard
-                .snapshot
-                .sentence_fixes
-                .retain(|other| other.id != fix.id);
-            if guard.snapshot.alerts.is_empty() {
-                guard.frontend_card_rect = None;
-            }
             true
         }
         OverlayCommand::DismissSentenceFix { fix_id } => {
@@ -2280,26 +2764,50 @@ fn dismiss_alert(
     active_lints: &mut ActiveLints,
     config: &Arc<AsyncMutex<Config>>,
 ) -> bool {
-    let Some(pos) = active_lints.iter().position(|(id, _, _)| id == alert_id) else {
+    let Some(pos) = active_lints.iter().position(|entry| entry.id() == alert_id) else {
         return false;
     };
-    let (_, actionable, suggestions) = active_lints.remove(pos);
-    let chars: Vec<char> = actionable.source_text.chars().collect();
-    let original = actionable.lint.get_str(&chars);
-    let category = actionable.lint.lint_kind.to_string();
-    let first_repl = suggestions
-        .first()
-        .map(|s| suggestion_replacement(&original, s))
-        .unwrap_or_default();
-    let _ = crate::voice::record_dismissed(&original, &first_repl, &category);
-    let _ = crate::voice::refresh_feedback();
-    crate::events::record_suggestion_event(
-        crate::events::EventKind::Dismissed,
-        &actionable.rule_name,
-        actionable.lint.span.len(),
-        0,
-    );
-    ignore_lint_in_config(config, actionable.lint, actionable.source_text);
+    match active_lints.remove(pos) {
+        ActiveAlertEntry::BrokerLint {
+            actionable,
+            suggestions,
+            ..
+        } => {
+            let chars: Vec<char> = actionable.source_text.chars().collect();
+            let original = actionable.lint.get_str(&chars);
+            let category = actionable.lint.lint_kind.to_string();
+            let first_repl = suggestions
+                .first()
+                .map(|s| suggestion_replacement(&original, s))
+                .unwrap_or_default();
+            let _ = crate::voice::record_dismissed(&original, &first_repl, &category);
+            let _ = crate::voice::refresh_feedback();
+            crate::events::record_suggestion_event(
+                crate::events::EventKind::Dismissed,
+                &actionable.rule_name,
+                actionable.lint.span.len(),
+                0,
+            );
+            ignore_lint_in_config(config, actionable.lint, actionable.source_text);
+        }
+        ActiveAlertEntry::SpanReplacement {
+            rule_name,
+            category,
+            original,
+            replacements,
+            ..
+        } => {
+            let first_repl = replacements.first().cloned().unwrap_or_default();
+            let _ = crate::voice::record_dismissed(&original, &first_repl, &category);
+            let _ = crate::voice::refresh_feedback();
+            crate::events::record_suggestion_event(
+                crate::events::EventKind::Dismissed,
+                &rule_name,
+                original.chars().count(),
+                0,
+            );
+        }
+    }
     remove_alert_from_snapshot(alert_id);
     true
 }
@@ -2380,6 +2888,31 @@ fn hit_test(state: &SharedOverlayState, cursor: Option<egui::Pos2>) -> (bool, Op
     (over_widget || over_card || over_alert, logical)
 }
 
+/// Whether the hover popover should be visible: only when the cursor is over a
+/// flagged lint span or inside the open popover card (or while dragging).
+fn should_show_hover_popover(state: &SharedOverlayState, cursor: Option<egui::Pos2>) -> bool {
+    if !state.snapshot.service_enabled || !state.snapshot.field_active {
+        return false;
+    }
+    if state.is_dragging {
+        return true;
+    }
+    let Some(cursor) = cursor else {
+        return false;
+    };
+    let lx = f64::from(cursor.x) - state.monitor_origin.0;
+    let ly = f64::from(cursor.y) - state.monitor_origin.1;
+    let over_card = state
+        .frontend_card_rect
+        .is_some_and(|cr| cr.contains(lx, ly, 14.0));
+    let over_alert = state
+        .snapshot
+        .alerts
+        .iter()
+        .any(|a| a.rect.contains(lx, ly, 6.0));
+    over_card || over_alert
+}
+
 /// Keeps the overlay click-through everywhere except over the `"elo"` widget, underlined words,
 /// or the open suggestion card, and turns clicks there into frontend events.
 ///
@@ -2389,6 +2922,7 @@ fn run_hit_test_loop(app: &AppHandle) {
     let mut prev_mouse_down = false;
     let mut press_origin: Option<(f64, f64)> = None;
     let mut hover_outside_since: Option<Instant> = None;
+    let mut was_hover_active = false;
 
     loop {
         let idle = !OVERLAY_RUNNING.load(Ordering::Relaxed) || {
@@ -2402,7 +2936,17 @@ fn run_hit_test_loop(app: &AppHandle) {
         });
 
         let cursor_pos = global_cursor_position();
-        let (cursor_over_interactive, logical_cursor) = hit_test(&lock_state(), cursor_pos);
+        let (cursor_over_interactive, logical_cursor, hover_active) = {
+            let state = lock_state();
+            let (over, logical) = hit_test(&state, cursor_pos);
+            let hover = should_show_hover_popover(&state, cursor_pos);
+            (over, logical, hover)
+        };
+        if was_hover_active && !hover_active {
+            let _ = app.emit("elo-overlay-hover-leave", ());
+        }
+        was_hover_active = hover_active;
+
         CURSOR_OVER_INTERACTIVE.store(cursor_over_interactive, Ordering::Relaxed);
         set_window_ignore_cursor(app, !cursor_over_interactive);
 
@@ -2475,6 +3019,8 @@ fn run_overlay_loop(
     let mut next_poll = Instant::now();
     let mut last_emitted_hash: u64 = 0;
     let mut last_observed_text_hash: Option<u64> = None;
+    let mut text_revision: u64 = 0;
+    let mut window_movement = WindowMovementState::default();
     let mut cached_linter_state: Option<(
         harper_core::Dialect,
         u64,
@@ -2551,6 +3097,7 @@ fn run_overlay_loop(
             broker.accessibility_permission_status() == AccessibilityPermissionStatus::Granted;
 
         if !service_enabled || !ax_trusted {
+            window_movement.clear();
             active_lints.clear();
             suggestion_count.set(0);
             {
@@ -2563,6 +3110,48 @@ fn run_overlay_loop(
                 guard.snapshot.field_rect = None;
             }
             set_window_ignore_cursor(app, true);
+            continue;
+        }
+
+        let target_window_moving = match broker.active_target_window_frame() {
+            Some((hwnd, frame, is_moving)) => window_movement.observe(
+                hwnd,
+                WindowFrame::from_rect(frame),
+                is_moving,
+                Instant::now(),
+            ),
+            None => {
+                window_movement.clear();
+                false
+            }
+        };
+
+        if target_window_moving {
+            active_lints.clear();
+            suggestion_count.set(0);
+            next_poll = Instant::now() + Duration::from_millis(80);
+            let snap = {
+                let mut guard = lock_state();
+                guard.frontend_card_rect = None;
+                guard.snapshot.service_enabled = service_enabled;
+                guard.snapshot.ax_trusted = ax_trusted;
+                guard.snapshot.field_active = false;
+                guard.snapshot.field_rect = None;
+                guard.snapshot.widget_rect = None;
+                guard.snapshot.alerts.clear();
+                guard.snapshot.selection = None;
+                guard.snapshot.sentence_fixes.clear();
+                guard.snapshot.clone()
+            };
+            set_window_ignore_cursor(app, true);
+            let state_hash = snapshot_state_hash(&snap, 0.0, 0.0, 0.0, 0.0);
+            if state_hash != last_emitted_hash {
+                last_emitted_hash = state_hash;
+                if windows_debug_enabled() {
+                    eprintln!("[elo-win-debug] hiding overlay while target window moves/resizes");
+                }
+                let _ = app.emit("elo-overlay-snapshot", &snap);
+            }
             continue;
         }
 
@@ -2593,8 +3182,13 @@ fn run_overlay_loop(
         let mut lint_callback = |text: &str| {
             let doc = Document::new_markdown_default(text, dictionary);
             let mut organized = linter.organized_lints(&doc);
-            for lints in organized.values_mut() {
+            let quoted = elocutio_analysis::quoted_char_ranges(text);
+            for (rule_name, lints) in organized.iter_mut() {
                 ignored_lints.remove_ignored(lints, &doc);
+                lints.retain(|lint| {
+                    !elocutio_analysis::is_in_quoted_range(lint.span.start, lint.span.end, &quoted)
+                        && !(rule_name == "PronounVerbAgreement" && lint.suggestions.is_empty())
+                });
             }
             organized
         };
@@ -2622,13 +3216,28 @@ fn run_overlay_loop(
         };
 
         let cursor_pos = broker.cursor_position();
+        #[cfg(target_os = "windows")]
+        let WindowsMonitorBounds {
+            logical: (mon_x, mon_y, mon_w, mon_h, main_h),
+            physical: phys_rect,
+        } = resolve_windows_monitor_bounds(app, raw_field_rect, cursor_pos);
+        #[cfg(not(target_os = "windows"))]
         let (mon_x, mon_y, mon_w, mon_h, main_h) =
             active_display_quartz_bounds(app, raw_field_rect, cursor_pos);
         let work_area =
             active_display_work_area(raw_field_rect, cursor_pos, mon_x, mon_y, mon_w, mon_h);
         let app_changed = lock_state().snapshot.app_bundle_id != bundle_id && has_active_field;
+        #[cfg(target_os = "windows")]
+        sync_overlay_window_to_display(
+            app,
+            (mon_x, mon_y, mon_w, mon_h, main_h),
+            phys_rect,
+            app_changed,
+        );
+        #[cfg(not(target_os = "windows"))]
         sync_overlay_window_to_display(app, mon_x, mon_y, mon_w, mon_h, main_h, app_changed);
 
+        let target_pid = broker.focused_pid().unwrap_or(0);
         let mut new_active_lints: ActiveLints = Vec::new();
         let mut alerts: Vec<EloAlert> = Vec::new();
         let mut source_text = String::new();
@@ -2696,7 +3305,13 @@ fn run_overlay_loop(
                     continue;
                 }
 
+                let (example_incorrect, example_correct) =
+                    elocutio_analysis::grammar_example_for_rule(&actionable.rule_name)
+                        .map(|(a, b)| (Some(a.to_string()), Some(b.to_string())))
+                        .unwrap_or((None, None));
                 let rect = EloRect::from_rect(actionable.rect, mon_x, mon_y);
+                let char_start = actionable.lint.span.start;
+                let char_end = actionable.lint.span.end;
                 alerts.push(EloAlert {
                     id: id.clone(),
                     rule_name: actionable.rule_name.clone(),
@@ -2704,18 +3319,31 @@ fn run_overlay_loop(
                     category_label: category_label.to_string(),
                     subcategory: subcategory.to_string(),
                     color: color.to_string(),
-                    original,
+                    original: original.clone(),
                     message: actionable.lint.message.clone(),
-                    context_before,
-                    context_after,
+                    context_before: context_before.clone(),
+                    context_after: context_after.clone(),
                     suggestions,
-                    char_start: actionable.lint.span.start,
-                    char_end: actionable.lint.span.end,
+                    char_start,
+                    char_end,
                     rect,
                     sentence_fix_id: None,
+                    source: "local".to_string(),
+                    example_incorrect,
+                    example_correct,
+                    revision: text_revision,
                 });
 
-                new_active_lints.push((id, actionable, raw_suggestions));
+                new_active_lints.push(ActiveAlertEntry::BrokerLint {
+                    id,
+                    actionable,
+                    suggestions: raw_suggestions,
+                    pid: target_pid,
+                    revision: text_revision,
+                    original,
+                    context_before,
+                    context_after,
+                });
             }
         }
 
@@ -2724,6 +3352,229 @@ fn run_overlay_loop(
                 source_text = text;
             } else if let Ok(Some(ft)) = broker.focused_text() {
                 source_text = ft.text;
+            }
+        }
+
+        let current_text_hash = if has_active_field {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            source_text.hash(&mut hasher);
+            Some(hasher.finish())
+        } else {
+            None
+        };
+        if current_text_hash != last_observed_text_hash {
+            text_revision = text_revision.saturating_add(1);
+            for alert in &mut alerts {
+                alert.revision = text_revision;
+            }
+        }
+
+        // Merge supplemental deterministic local rules (subject-verb, less/fewer, word choice, conciseness).
+        if has_active_field && !source_text.is_empty() {
+            let source_chars: Vec<char> = source_text.chars().collect();
+            let fallback_rect = raw_field_rect
+                .map(|r| EloRect::from_rect(r, mon_x, mon_y))
+                .unwrap_or_default();
+
+            for edit in elocutio_analysis::supplemental_local_edits(&source_text) {
+                if edit.char_end > source_chars.len()
+                    || edit.char_start >= edit.char_end
+                    || alerts.iter().any(|existing| {
+                        edit.char_start < existing.char_end && existing.char_start < edit.char_end
+                    })
+                {
+                    continue;
+                }
+                let (category, category_label, subcategory, color) = match edit.category {
+                    elocutio_core::Category::Grammar => {
+                        ("correctness", "Correctness", "Grammar", "#E5484D")
+                    }
+                    elocutio_core::Category::Conciseness => {
+                        ("clarity", "Clarity", "Conciseness", "#2563EB")
+                    }
+                    elocutio_core::Category::WordChoice => {
+                        ("engagement", "Engagement", "Word choice", "#10B981")
+                    }
+                    _ => ("correctness", "Correctness", "Grammar", "#E5484D"),
+                };
+                let (context_before, context_after) =
+                    extract_context_snippets(&source_chars, edit.char_start, edit.char_end);
+                let suggestions: Vec<EloSuggestion> = edit
+                    .replacements
+                    .iter()
+                    .map(|repl| EloSuggestion {
+                        kind: "replace".to_string(),
+                        label: repl.clone(),
+                        replacement: repl.clone(),
+                    })
+                    .collect();
+                let id = format!("{}:{}:{}", edit.rule_name, edit.char_start, edit.char_end);
+                alerts.push(EloAlert {
+                    id: id.clone(),
+                    rule_name: edit.rule_name.to_string(),
+                    category: category.to_string(),
+                    category_label: category_label.to_string(),
+                    subcategory: subcategory.to_string(),
+                    color: color.to_string(),
+                    original: edit.original.clone(),
+                    message: edit.explanation,
+                    context_before: context_before.clone(),
+                    context_after: context_after.clone(),
+                    suggestions,
+                    char_start: edit.char_start,
+                    char_end: edit.char_end,
+                    rect: EloRect {
+                        x: fallback_rect.x,
+                        y: fallback_rect.y,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    sentence_fix_id: None,
+                    source: "local".to_string(),
+                    example_incorrect: edit.example_incorrect,
+                    example_correct: edit.example_correct,
+                    revision: text_revision,
+                });
+                new_active_lints.push(ActiveAlertEntry::SpanReplacement {
+                    id,
+                    rule_name: edit.rule_name.to_string(),
+                    category: category.to_string(),
+                    char_start: edit.char_start,
+                    char_end: edit.char_end,
+                    original: edit.original,
+                    context_before,
+                    context_after,
+                    replacements: edit.replacements,
+                    pid: target_pid,
+                    revision: text_revision,
+                });
+            }
+
+            // Merge fresh or safely remapped LLM suggestions from llm_cache.
+            let live_llm_hash = crate::llm_cache::text_hash(&source_text);
+            if let Ok(Some(cached)) = crate::llm_cache::read()
+                && (cached.pid == target_pid || cached.pid == 0)
+            {
+                let exact_hash = cached.text_hash == live_llm_hash;
+                for suggestion in cached.suggestions {
+                    let (char_start, char_end) = if exact_hash {
+                        (suggestion.char_start, suggestion.char_end)
+                    } else if let Some(remapped) = verify_or_remap_span(
+                        &source_text,
+                        suggestion.char_start,
+                        suggestion.char_end,
+                        &suggestion.original,
+                        "",
+                        "",
+                    ) {
+                        remapped
+                    } else {
+                        continue;
+                    };
+                    if char_end > source_chars.len()
+                        || char_start >= char_end
+                        || alerts.iter().any(|existing| {
+                            char_start < existing.char_end && existing.char_start < char_end
+                        })
+                    {
+                        continue;
+                    }
+                    let (category, category_label, subcategory, color) = match suggestion.category {
+                        elocutio_core::Category::Spelling => {
+                            ("correctness", "Correctness", "Spelling", "#E5484D")
+                        }
+                        elocutio_core::Category::Punctuation => {
+                            ("correctness", "Correctness", "Punctuation", "#E5484D")
+                        }
+                        elocutio_core::Category::Capitalization => {
+                            ("correctness", "Correctness", "Capitalization", "#E5484D")
+                        }
+                        elocutio_core::Category::Grammar => {
+                            ("correctness", "Correctness", "Grammar", "#E5484D")
+                        }
+                        elocutio_core::Category::Conciseness | elocutio_core::Category::Clarity => {
+                            ("clarity", "Clarity", "Conciseness", "#2563EB")
+                        }
+                        elocutio_core::Category::WordChoice => {
+                            ("engagement", "Engagement", "Word choice", "#10B981")
+                        }
+                        elocutio_core::Category::Tone => {
+                            ("delivery", "Delivery", "Tone", "#7C3AED")
+                        }
+                        elocutio_core::Category::Style
+                        | elocutio_core::Category::Consistency
+                        | elocutio_core::Category::Formatting => {
+                            ("style", "Style guide", "Style", "#191F70")
+                        }
+                    };
+                    let (context_before, context_after) =
+                        extract_context_snippets(&source_chars, char_start, char_end);
+                    let mut replacements = vec![suggestion.replacement.clone()];
+                    let mut suggestions = vec![if suggestion.replacement.is_empty() {
+                        EloSuggestion {
+                            kind: "remove".to_string(),
+                            label: "Remove".to_string(),
+                            replacement: String::new(),
+                        }
+                    } else {
+                        EloSuggestion {
+                            kind: "replace".to_string(),
+                            label: suggestion.replacement.clone(),
+                            replacement: suggestion.replacement.clone(),
+                        }
+                    }];
+                    for alt in &suggestion.alternatives {
+                        if !alt.is_empty() && !replacements.contains(alt) {
+                            replacements.push(alt.clone());
+                            suggestions.push(EloSuggestion {
+                                kind: "replace".to_string(),
+                                label: alt.clone(),
+                                replacement: alt.clone(),
+                            });
+                        }
+                    }
+                    let id = format!("llm:{}:{}:{}", category, char_start, char_end);
+                    alerts.push(EloAlert {
+                        id: id.clone(),
+                        rule_name: format!("llm:{category}"),
+                        category: category.to_string(),
+                        category_label: category_label.to_string(),
+                        subcategory: subcategory.to_string(),
+                        color: color.to_string(),
+                        original: suggestion.original.clone(),
+                        message: suggestion.explanation,
+                        context_before: context_before.clone(),
+                        context_after: context_after.clone(),
+                        suggestions,
+                        char_start,
+                        char_end,
+                        rect: EloRect {
+                            x: fallback_rect.x,
+                            y: fallback_rect.y,
+                            width: 0.0,
+                            height: 0.0,
+                        },
+                        sentence_fix_id: None,
+                        source: "llm".to_string(),
+                        example_incorrect: suggestion.example_incorrect,
+                        example_correct: suggestion.example_correct,
+                        revision: text_revision,
+                    });
+                    new_active_lints.push(ActiveAlertEntry::SpanReplacement {
+                        id,
+                        rule_name: format!("llm:{category}"),
+                        category: category.to_string(),
+                        char_start,
+                        char_end,
+                        original: suggestion.original,
+                        context_before,
+                        context_after,
+                        replacements,
+                        pid: target_pid,
+                        revision: text_revision,
+                    });
+                }
             }
         }
 
@@ -2740,7 +3591,8 @@ fn run_overlay_loop(
                 rect: EloRect::from_rect(selection.rect, mon_x, mon_y),
             });
 
-        let word_count = source_text.split_whitespace().count();
+        let metrics = elocutio_analysis::compute_text_metrics(&source_text);
+        let word_count = metrics.word_count;
         let score = calculate_writing_score(word_count, &alerts);
         suggestion_count.set(alerts.len());
         active_lints = new_active_lints;
@@ -2751,16 +3603,6 @@ fn run_overlay_loop(
             .iter()
             .map(|r| EloRect::from_rect(*r, mon_x, mon_y))
             .collect();
-
-        let target_pid = broker.focused_pid().unwrap_or(0);
-        let current_text_hash = if has_active_field {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            source_text.hash(&mut hasher);
-            Some(hasher.finish())
-        } else {
-            None
-        };
 
         let (snapshot, dismissed_by_typing) = {
             let mut guard = lock_state();
@@ -2800,6 +3642,10 @@ fn run_overlay_loop(
                 tone,
                 score,
                 word_count,
+                sentence_count: metrics.sentence_count,
+                readability_score: metrics.readability_score,
+                readability_label: metrics.readability_label,
+                revision: text_revision,
                 source_text,
                 selection,
                 sentence_fixes,
@@ -2815,46 +3661,28 @@ fn run_overlay_loop(
         }
 
         // Emit update event when snapshot changes
-        let state_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            snapshot.field_active.hash(&mut hasher);
-            snapshot.app_bundle_id.hash(&mut hasher);
-            (mon_x as i32).hash(&mut hasher);
-            (mon_y as i32).hash(&mut hasher);
-            (mon_w as i32).hash(&mut hasher);
-            (mon_h as i32).hash(&mut hasher);
-            snapshot.alerts.len().hash(&mut hasher);
-            for a in &snapshot.alerts {
-                a.id.hash(&mut hasher);
-                a.message.hash(&mut hasher);
-                a.category.hash(&mut hasher);
-                (a.rect.x as i32).hash(&mut hasher);
-                (a.rect.y as i32).hash(&mut hasher);
-            }
-            if let Some(fr) = snapshot.field_rect {
-                (fr.x as i32).hash(&mut hasher);
-                (fr.y as i32).hash(&mut hasher);
-                (fr.width as i32).hash(&mut hasher);
-                (fr.height as i32).hash(&mut hasher);
-            }
-            if let Some(wr) = snapshot.widget_rect {
-                (wr.x as i32).hash(&mut hasher);
-                (wr.y as i32).hash(&mut hasher);
-            }
-            if let Some(selection) = &snapshot.selection {
-                selection.char_start.hash(&mut hasher);
-                selection.char_end.hash(&mut hasher);
-            }
-            for fix in &snapshot.sentence_fixes {
-                fix.id.hash(&mut hasher);
-                fix.corrected.hash(&mut hasher);
-            }
-            hasher.finish()
-        };
+        let state_hash = snapshot_state_hash(&snapshot, mon_x, mon_y, mon_w, mon_h);
 
         if state_hash != last_emitted_hash {
             last_emitted_hash = state_hash;
+            if windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] snapshot: bundle={:?} active={} field_active={} text_len={} raw_field_rect={:?} field_rect={:?} mon=({:.1},{:.1},{:.1}x{:.1}) alerts={} has_sel={} widget_rect={:?}",
+                    snapshot.app_bundle_id,
+                    has_active_field,
+                    snapshot.field_active,
+                    snapshot.source_text.len(),
+                    raw_field_rect,
+                    snapshot.field_rect,
+                    mon_x,
+                    mon_y,
+                    mon_w,
+                    mon_h,
+                    snapshot.alerts.len(),
+                    snapshot.selection.is_some(),
+                    snapshot.widget_rect,
+                );
+            }
             let _ = app.emit("elo-overlay-snapshot", &snapshot);
         }
     }
@@ -2965,6 +3793,11 @@ mod tests {
             sentences("lets go. I want this! Done?  Yes\nNext line"),
             ["lets go.", "I want this!", "Done?", "Yes", "Next line"]
         );
+        // Standalone CR paragraph breaks from Microsoft Word also split sentences cleanly.
+        assert_eq!(
+            sentences("Sincerely,\r\rTheir There are an apple"),
+            ["Sincerely,", "Their There are an apple"]
+        );
         // A full stop inside a number or a file name does not end a sentence.
         assert_eq!(
             sentences("Pay 3.50 for v1.2 now."),
@@ -3001,6 +3834,10 @@ mod tests {
             char_end: end,
             rect: EloRect::default(),
             sentence_fix_id: None,
+            source: "local".to_string(),
+            example_incorrect: None,
+            example_correct: None,
+            revision: 1,
         }
     }
 
@@ -3174,6 +4011,60 @@ mod tests {
     }
 
     #[test]
+    fn hover_popover_visibility_requires_cursor_over_lint_or_popover() {
+        let mut state = SharedOverlayState::default();
+        state.snapshot.service_enabled = true;
+        state.snapshot.field_active = true;
+        state.snapshot.alerts.push(EloAlert {
+            id: "SpellCheck:0:5".to_string(),
+            rule_name: "SpellCheck".to_string(),
+            category: "correctness".to_string(),
+            category_label: "Correctness".to_string(),
+            subcategory: "Spelling".to_string(),
+            color: "#E5484D".to_string(),
+            original: "Moing".to_string(),
+            message: "Unknown word".to_string(),
+            context_before: String::new(),
+            context_after: " forward".to_string(),
+            suggestions: Vec::new(),
+            char_start: 0,
+            char_end: 5,
+            rect: rect(120.0, 200.0, 48.0, 18.0),
+            sentence_fix_id: None,
+            source: "local".to_string(),
+            example_incorrect: None,
+            example_correct: None,
+            revision: 1,
+        });
+
+        // Lints exist in the active field, but cursor is elsewhere -> hidden.
+        assert!(!should_show_hover_popover(
+            &state,
+            Some(egui::pos2(20.0, 20.0))
+        ));
+        assert!(!should_show_hover_popover(&state, None));
+
+        // Cursor hovers over the flagged lint span -> visible.
+        assert!(should_show_hover_popover(
+            &state,
+            Some(egui::pos2(140.0, 210.0))
+        ));
+
+        // Popover card opens below the span and cursor moves inside it -> stays visible.
+        state.frontend_card_rect = Some(rect(120.0, 224.0, 220.0, 140.0));
+        assert!(should_show_hover_popover(
+            &state,
+            Some(egui::pos2(180.0, 280.0))
+        ));
+
+        // Cursor moves away from both the lint span and the popover card -> hidden.
+        assert!(!should_show_hover_popover(
+            &state,
+            Some(egui::pos2(500.0, 500.0))
+        ));
+    }
+
+    #[test]
     fn the_dictionary_fingerprint_sees_replaced_words() {
         use harper_core::DictWordMetadata;
         use harper_core::spell::MutableDictionary;
@@ -3195,6 +4086,45 @@ mod tests {
             dictionary(&["alpha", "gamma"])
         );
         assert_ne!(dictionary(&["alpha"]), dictionary(&["alpha", "beta"]));
+    }
+
+    #[test]
+    fn adding_a_word_to_user_dictionary_clears_subsequent_lints() {
+        use harper_core::DictWordMetadata;
+
+        let mut config = Config::new();
+        let sample = "We tested blorple yesterday.";
+        let fp_before = dictionary_fingerprint(&config.mutable_dictionary);
+        let dict_before =
+            Config::dictionary_from_user_dictionary(config.mutable_dictionary.clone());
+        let mut linter_before = config.create_linter();
+        let doc_before = Document::new_markdown_default(sample, &dict_before);
+        let lints_before = linter_before.organized_lints(&doc_before);
+        assert!(
+            lints_before.values().flatten().any(|lint| {
+                let chars: Vec<char> = sample.chars().collect();
+                lint.get_str(&chars) == "blorple"
+            }),
+            "expected blorple to be flagged before adding to dictionary"
+        );
+
+        config
+            .mutable_dictionary
+            .append_word_str("blorple", DictWordMetadata::default());
+        let fp_after = dictionary_fingerprint(&config.mutable_dictionary);
+        assert_ne!(fp_before, fp_after);
+
+        let dict_after = Config::dictionary_from_user_dictionary(config.mutable_dictionary.clone());
+        let mut linter_after = config.create_linter();
+        let doc_after = Document::new_markdown_default(sample, &dict_after);
+        let lints_after = linter_after.organized_lints(&doc_after);
+        assert!(
+            !lints_after.values().flatten().any(|lint| {
+                let chars: Vec<char> = sample.chars().collect();
+                lint.get_str(&chars) == "blorple"
+            }),
+            "expected blorple to be ignored after adding to dictionary"
+        );
     }
 
     #[test]
@@ -3444,5 +4374,107 @@ mod tests {
             Some(99)
         ));
         assert!(state.frontend_card_rect.is_none());
+    }
+
+    #[test]
+    fn physical_to_logical_monitor_rect_handles_ultrawide_and_dpi_scaling() {
+        // 3440x1440 ultrawide at 125% scaling
+        assert_eq!(
+            physical_to_logical_monitor_rect(0, 0, 3440, 1440, 1.25),
+            (0.0, 0.0, 2752.0, 1152.0)
+        );
+        // Secondary left ultrawide at 150% scaling with negative physical origin
+        assert_eq!(
+            physical_to_logical_monitor_rect(-3840, 0, 3840, 1600, 1.5),
+            (-2560.0, 0.0, 2560.0, 1066.6666666666667)
+        );
+        // Degenerate zero scale safely falls back to 1.0
+        assert_eq!(
+            physical_to_logical_monitor_rect(0, 0, 1920, 1080, 0.0),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+    }
+
+    #[test]
+    fn windows_debug_env_flag_parses_truthy_values() {
+        assert!(is_truthy_debug_env(Some("1")));
+        assert!(is_truthy_debug_env(Some(" true ")));
+        assert!(is_truthy_debug_env(Some("yes")));
+        assert!(is_truthy_debug_env(Some("ON")));
+        assert!(!is_truthy_debug_env(Some("0")));
+        assert!(!is_truthy_debug_env(Some("")));
+        assert!(!is_truthy_debug_env(None));
+    }
+
+    #[test]
+    fn window_movement_state_suppresses_during_drag_resize_and_settle() {
+        let t0 = Instant::now();
+        let initial = WindowFrame {
+            x: 100.0,
+            y: 100.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let mut tracker = WindowMovementState::default();
+
+        // First observation of a stationary window does not suppress.
+        assert!(!tracker.observe(42, initial, false, t0));
+
+        // Moving the window frame suppresses and starts the settle window.
+        let moved = WindowFrame {
+            x: 140.0,
+            ..initial
+        };
+        assert!(tracker.observe(42, moved, false, t0 + Duration::from_millis(50)));
+        // Sub-threshold jitter stays suppressed during settle debounce, then clears after settle.
+        assert!(tracker.observe(42, moved, false, t0 + Duration::from_millis(200)));
+        assert!(!tracker.observe(
+            42,
+            moved,
+            false,
+            t0 + Duration::from_millis(50) + WINDOW_MOVEMENT_SETTLE_DELAY
+        ));
+
+        // OS-reported moving/resizing flag also suppresses and resets on new hwnd.
+        assert!(tracker.observe(42, moved, true, t0 + Duration::from_secs(1)));
+        assert!(!tracker.observe(99, initial, false, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn verify_or_remap_span_handles_exact_shift_ambiguous_and_stale() {
+        // Exact match at original span
+        assert_eq!(
+            verify_or_remap_span("We is ready.", 3, 5, "is", "We ", " ready."),
+            Some((3, 5))
+        );
+
+        // Unrelated edit before the suggestion shifts offsets uniquely via context
+        assert_eq!(
+            verify_or_remap_span("Today, We is ready.", 3, 5, "is", "We ", " ready."),
+            Some((10, 12))
+        );
+
+        // Ambiguous repeated phrase with identical context is rejected
+        assert_eq!(
+            verify_or_remap_span("We is ready and We is ready.", 3, 5, "is", "We ", " ready."),
+            Some((3, 5))
+        );
+        assert_eq!(
+            verify_or_remap_span(
+                "Note: We is ready and We is ready.",
+                3,
+                5,
+                "is",
+                "We ",
+                " ready."
+            ),
+            None
+        );
+
+        // Text changed inside the span -> rejected
+        assert_eq!(
+            verify_or_remap_span("We are ready.", 3, 5, "is", "We ", " ready."),
+            None
+        );
     }
 }

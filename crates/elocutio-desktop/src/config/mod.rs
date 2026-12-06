@@ -136,6 +136,19 @@ pub struct Config {
     /// when automatic enablement would otherwise turn the app on. This is the
     /// control the privacy docs promise for "apps you exclude".
     pub blocklist: Vec<String>,
+    /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
+    pub theme_mode: String,
+    /// Whether local context-aware suggestion reranking is enabled.
+    pub context_rerank_enabled: bool,
+}
+
+/// Normalizes a theme preference to `"light"`, `"dark"`, or `"system"`.
+pub fn normalize_theme_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => "system".to_string(),
+    }
 }
 
 impl Config {
@@ -165,6 +178,8 @@ impl Config {
             widget_anchors: crate::widget_anchor::WidgetAnchors::default(),
             local_only: false,
             blocklist: Vec::new(),
+            theme_mode: "system".to_string(),
+            context_rerank_enabled: true,
         }
     }
 
@@ -462,6 +477,60 @@ impl Config {
             .with_lint_config(self.lint_config.clone())
     }
 
+    pub(crate) fn disabled_supplemental_rules(&self) -> std::collections::HashSet<&'static str> {
+        [
+            "LocalPronounVerbAgreement",
+            "LocalCountNounFewer",
+            "LocalYourYoure",
+            "LocalWordChoiceNominalization",
+            "LocalConciseSubordinator",
+            "LocalConciseTimePhrase",
+            "LocalConciseConditional",
+            "LocalWordChoiceQuantifier",
+            "LocalConciseModal",
+            "LocalConciseInfinitive",
+        ]
+        .into_iter()
+        // Harper's curated config has no entries for Elocutio's rules.
+        .filter(|rule| self.lint_config.has_rule(rule) && !self.lint_config.is_rule_enabled(rule))
+        .collect()
+    }
+
+    pub fn load_muted_phrases() -> std::collections::BTreeSet<String> {
+        let Some(path) = Self::folder_path().map(|folder| folder.join("muted-phrases.txt")) else {
+            return std::collections::BTreeSet::new();
+        };
+        let Ok(contents) = fs::read_to_string(path) else {
+            return std::collections::BTreeSet::new();
+        };
+        contents
+            .lines()
+            .map(|line| line.trim().to_ascii_lowercase())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    pub fn mute_phrase(phrase: &str) -> Result<bool, String> {
+        let normalized = phrase.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        let Some(folder) = Self::folder_path() else {
+            return Err("Could not find the application support directory.".to_string());
+        };
+        fs::create_dir_all(&folder)
+            .map_err(|error| format!("Could not create config directory: {error}"))?;
+        let path = folder.join("muted-phrases.txt");
+        let mut set = Self::load_muted_phrases();
+        let inserted = set.insert(normalized);
+        if inserted {
+            let body = set.into_iter().collect::<Vec<_>>().join("\n");
+            fs::write(path, body)
+                .map_err(|error| format!("Could not save muted phrases: {error}"))?;
+        }
+        Ok(inserted)
+    }
+
     #[allow(dead_code)]
     pub fn folder_path() -> Option<PathBuf> {
         dirs::config_dir().map(|path| path.join("elocutio"))
@@ -509,6 +578,8 @@ impl Config {
             "widget_anchors": self.widget_anchors,
             "local_only": self.local_only,
             "blocklist": self.blocklist,
+            "theme_mode": self.theme_mode,
+            "context_rerank_enabled": self.context_rerank_enabled,
         }))
     }
 
@@ -562,6 +633,13 @@ impl Config {
                 .unwrap_or_default(),
             local_only: deserialize_optional_field(object, "local_only")?.unwrap_or(false),
             blocklist: deserialize_optional_field(object, "blocklist")?.unwrap_or_default(),
+            theme_mode: normalize_theme_mode(
+                &deserialize_optional_field::<Option<String>>(object, "theme_mode")?
+                    .flatten()
+                    .unwrap_or_else(|| "system".to_string()),
+            ),
+            context_rerank_enabled: deserialize_optional_field(object, "context_rerank_enabled")?
+                .unwrap_or(true),
         })
     }
 }
@@ -615,6 +693,26 @@ fn write_atomically(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
 mod tests {
     use super::{Config, Integration};
     use harper_core::DictWordMetadata;
+
+    #[test]
+    fn supplemental_rules_default_to_enabled_and_respect_saved_overrides() {
+        let mut config = Config::default();
+        assert!(config.disabled_supplemental_rules().is_empty());
+
+        config
+            .lint_config
+            .set_rule_enabled("LocalWordChoiceNominalization", false);
+        config
+            .lint_config
+            .set_rule_enabled("LocalConciseSubordinator", true);
+        let saved = config.serialize_main().unwrap();
+        let restored: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        config.lint_config = serde_json::from_value(restored["lint_config"].clone()).unwrap();
+        assert_eq!(
+            config.disabled_supplemental_rules(),
+            std::collections::HashSet::from(["LocalWordChoiceNominalization"])
+        );
+    }
 
     #[test]
     fn serialize_main_excludes_dictionary_word_list() {

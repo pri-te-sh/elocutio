@@ -23,8 +23,10 @@ mod coalesce;
 pub mod color;
 mod commands;
 pub mod config;
+pub mod context_ranker;
 pub mod elo_overlay;
 pub mod events;
+pub mod feedback;
 pub mod gate;
 pub mod highlighter_service;
 pub mod lint_kind_color;
@@ -47,6 +49,7 @@ pub mod rect;
 pub mod rewrite;
 mod tray;
 pub mod undo;
+pub mod updates;
 pub mod usage;
 pub mod voice;
 pub mod widget_anchor;
@@ -119,6 +122,18 @@ pub fn platform_action_shortcut_spec(is_macos: bool) -> (Modifiers, &'static str
             Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT,
             "Ctrl+Alt+Shift+E",
         )
+    }
+}
+
+/// Returns the modifier chord for global card-navigation shortcuts.
+///
+/// On Windows, bare `Ctrl+Alt` collides with `AltGr` on international keyboard layouts, and
+/// `Ctrl+Alt+Shift` is reserved for action shortcuts (`E`/`A`/`Z`), so `Alt+Shift` is used.
+pub fn platform_card_shortcut_modifiers(is_macos: bool) -> Modifiers {
+    if is_macos {
+        Modifiers::CONTROL | Modifiers::ALT
+    } else {
+        Modifiers::ALT | Modifiers::SHIFT
     }
 }
 
@@ -210,43 +225,34 @@ fn register_shortcuts(app: &tauri::AppHandle) {
 fn register_card_shortcuts(app: &tauri::AppHandle) {
     use crate::config::CardCommand;
 
+    let card_mods = platform_card_shortcut_modifiers(cfg!(target_os = "macos"));
     let bindings: [(Modifiers, Code, CardCommand, &str); 6] = [
+        (card_mods, Code::KeyG, CardCommand::Focus, "focus the card"),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
-            Code::KeyG,
-            CardCommand::Focus,
-            "focus the card",
-        ),
-        (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyN,
             CardCommand::NextSuggestion,
             "next suggestion",
         ),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyB,
             CardCommand::PreviousSuggestion,
             "previous suggestion",
         ),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyA,
             CardCommand::Accept,
             "accept the suggestion",
         ),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyD,
             CardCommand::Dismiss,
             "dismiss the suggestion",
         ),
-        (
-            Modifiers::CONTROL | Modifiers::ALT,
-            Code::KeyK,
-            CardCommand::Close,
-            "close the card",
-        ),
+        (card_mods, Code::KeyK, CardCommand::Close, "close the card"),
     ];
 
     for (modifiers, code, command, label) in bindings {
@@ -261,6 +267,12 @@ fn register_card_shortcuts(app: &tauri::AppHandle) {
             });
         if let Err(error) = result {
             eprintln!("Could not register the shortcut to {label}: {error}");
+            #[cfg(target_os = "windows")]
+            crate::rewrite::notify(
+                app,
+                "Shortcut unavailable",
+                &format!("Could not register the shortcut to {label}: {error}"),
+            );
         }
     }
 }
@@ -419,13 +431,29 @@ fn run_tauri(context: tauri::Context) {
     );
     let config = Arc::new(Mutex::new(config));
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(config.clone())
         .manage(RwLock::new(broker))
-        .manage(async_runtime)
+        .manage(async_runtime);
+
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        if !should_skip_show_on_second_instance(&argv)
+            && let Err(error) = windows::show_settings_window(app)
+        {
+            tracing::warn!("Could not show settings window from second instance: {error}");
+        }
+    }));
+
+    #[cfg(target_os = "windows")]
+    let autostart_args: Option<Vec<&'static str>> = Some(vec!["--autostart"]);
+    #[cfg(not(target_os = "windows"))]
+    let autostart_args: Option<Vec<&'static str>> = None;
+
+    builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            autostart_args,
         ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
@@ -455,6 +483,14 @@ fn run_tauri(context: tauri::Context) {
 
             let _ = is_first_launch;
             let _ = onboarding_completed;
+            #[cfg(target_os = "windows")]
+            {
+                let _ = windows::sync_windows_autostart_run_entry(&app.package_info().name, false);
+                if !Args::parse().should_start_hidden() {
+                    windows::show_settings_window(app.handle())?;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             windows::show_settings_window(app.handle())?;
 
             Ok(())
@@ -462,6 +498,19 @@ fn run_tauri(context: tauri::Context) {
         .build(context)
         .expect("error while building tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } = &event
+                && windows::should_hide_window_on_close(cfg!(target_os = "windows"), label)
+            {
+                api.prevent_close();
+                if let Some(window) = app.get_webview_window(label) {
+                    let _ = window.hide();
+                }
+            }
+
             if let tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::Destroyed,
@@ -488,9 +537,14 @@ fn run_tauri(context: tauri::Context) {
         });
 }
 
+#[cfg(target_os = "windows")]
+fn should_skip_show_on_second_instance(argv: &[String]) -> bool {
+    argv.iter().any(|arg| arg == "--autostart")
+}
+
 #[cfg(test)]
 mod shortcut_tests {
-    use super::platform_action_shortcut_spec;
+    use super::{platform_action_shortcut_spec, platform_card_shortcut_modifiers};
     use tauri_plugin_global_shortcut::Modifiers;
 
     #[test]
@@ -506,5 +560,35 @@ mod shortcut_tests {
         let (mods, hint) = platform_action_shortcut_spec(true);
         assert_eq!(mods, Modifiers::ALT | Modifiers::SUPER);
         assert_eq!(hint, "⌥⌘E");
+    }
+
+    #[test]
+    fn windows_card_shortcuts_avoid_altgr_and_action_chords() {
+        let card_mods = platform_card_shortcut_modifiers(false);
+        let (action_mods, _) = platform_action_shortcut_spec(false);
+        assert_ne!(card_mods, Modifiers::CONTROL | Modifiers::ALT);
+        assert!(!card_mods.contains(Modifiers::SUPER));
+        assert_ne!(card_mods, action_mods);
+    }
+
+    #[test]
+    fn macos_card_shortcuts_keep_control_alt() {
+        assert_eq!(
+            platform_card_shortcut_modifiers(true),
+            Modifiers::CONTROL | Modifiers::ALT
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn second_instance_shows_window_unless_autostart_arg_passed() {
+        assert!(!super::should_skip_show_on_second_instance(&[]));
+        assert!(!super::should_skip_show_on_second_instance(&[
+            "elocutio.exe".to_string()
+        ]));
+        assert!(super::should_skip_show_on_second_instance(&[
+            "elocutio.exe".to_string(),
+            "--autostart".to_string()
+        ]));
     }
 }
